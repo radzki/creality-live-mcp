@@ -587,6 +587,11 @@ def live_actions(filter: str = "", detail: bool = False) -> str:
         else:
             params = ", ".join(p["name"] + ("*" if p.get("required") else "") for p in a.get("params", []))
             lines.append(f"{a['id']}({params}){gated}")
+        if a["id"] == "apply_config":
+            lines.append("    apply_config also takes scope ('global' or 'object') and object_name. With "
+                         "scope='object' the keys become overrides on that one object (e.g. per-part infill). "
+                         "Without a scope it writes to the object selected in the 3D view, if any, so pass "
+                         "scope='global' for global changes.")
     extra = "Also accepted: new_project, reset_config, get_slice_result, dismiss_notifications."
     return "\n".join(lines) + ("\n" + extra if not needle else "")
 
