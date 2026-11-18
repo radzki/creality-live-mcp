@@ -48,6 +48,7 @@ Also needed on the system: `xdotool` and ImageMagick (`import`) for window listi
 | `live_call` | Run one action and return the app's reply |
 | `live_state` | Scene summary: presets, objects, sizes, positions, slice result |
 | `live_screenshot` | Capture an app window, even when it is covered |
+| `live_camera` | Grab one frame from the printer camera through the app's video proxy |
 | `live_release` | Hand the AI panel back to Creality's assistant |
 
 ## Configuration

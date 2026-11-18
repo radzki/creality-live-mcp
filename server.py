@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import html
+import ipaddress
 import json
 import os
 import re
@@ -74,7 +75,8 @@ mcp = MCPServer(
         "Live control of the running Creality Print window. Call live_status first; if the app is not "
         "running use live_launch, and if the AI panel is not open ask the user to click the green mascot "
         "button at the bottom-right of the 3D view once. Use live_actions to see what the app can do, "
-        "live_call to do it, live_state to read the scene, and live_screenshot to look at the window. "
+        "live_call to do it, live_state to read the scene, live_screenshot to look at the window, and "
+        "live_camera to look at the printer bed. "
         "Actions that reach the physical printer are refused unless the user enabled them."
     ),
 )
@@ -508,6 +510,67 @@ def live_screenshot(window_id: int | None = None, max_width: int = 1600) -> Imag
     if r.returncode != 0 or not r.stdout:
         raise ToolError("Screenshot failed: " + r.stderr.decode("utf-8", "replace")[:300])
     return Image(data=r.stdout, format="png")
+
+
+def _app_http_port() -> int:
+    for t in _targets():
+        m = re.match(r"http://localhost:(\d+)/", t["url"])
+        if m:
+            return int(m.group(1))
+    return 13666
+
+
+def _default_printer_ip() -> str:
+    data = _call("list_printers", {}, 15).get("data")
+    items = data.get("items", []) if isinstance(data, dict) else []
+    online = [p for p in items if p.get("online") and p.get("ip")]
+    current = [p for p in online if p.get("is_current")]
+    pick = current or online
+    if len(pick) == 1:
+        return pick[0]["ip"]
+    if not pick:
+        raise ToolError("No online printer found; pass the printer's IP address.")
+    raise ToolError("Several printers are online; pass one IP: "
+                    + ", ".join(f"{p.get('name')} ({p['ip']})" for p in pick))
+
+
+@mcp.tool(annotations=READ_ONLY)
+def live_camera(ip: str | None = None) -> Image:
+    """Grab one frame from the printer's camera, to see the bed and the print. Uses the app's own
+    video proxy, so Creality Print must be running. `ip` defaults to the only online printer."""
+    addr = ip or _default_printer_ip()
+    try:
+        ipaddress.ip_address(addr)
+    except ValueError:
+        raise ToolError(f"Not an IP address: {addr!r}")
+    url = f"http://127.0.0.1:{_app_http_port()}/videostream?ip={addr}&timestamp={int(time.time())}"
+    try:
+        resp = _opener.open(url, timeout=15)
+    except OSError as e:
+        raise ToolError(f"Could not open the camera stream: {e}")
+    buf, frames, frame = b"", 0, None
+    deadline = time.time() + 15
+    try:
+        # The first frames can be stale; take the third, or the latest one before the deadline.
+        while frames < 3 and time.time() < deadline and len(buf) < 16_000_000:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            buf += chunk
+            while True:
+                m = re.search(rb"Content-Length: (\d+)\r\n\r\n", buf)
+                if not m or len(buf) < m.end() + int(m.group(1)):
+                    break
+                frame = buf[m.end():m.end() + int(m.group(1))]
+                buf = buf[m.end() + int(m.group(1)):]
+                frames += 1
+    except OSError:
+        pass
+    finally:
+        resp.close()
+    if not frame or not frame.startswith(b"\xff\xd8"):
+        raise ToolError("The camera stream returned no frame. The printer may be offline or have no camera.")
+    return Image(data=frame, format="jpeg")
 
 
 @mcp.tool(annotations=CHANGES_APP)
