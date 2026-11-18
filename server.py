@@ -1,0 +1,540 @@
+"""creality-live-mcp: drive a running Creality Print window live.
+
+How it works
+------------
+Creality Print 7.x ships an "AI Chat Assistant" panel: a web view whose page
+talks to native code through a script-message bridge (window.wx.postMessage)
+and receives replies through window.handleSlicerEvent(). The native side
+exposes ~50 slicer actions (import, move, rotate, arrange, apply_config,
+slice, ...) that run on the GUI thread, so every call is visible in the app.
+
+This server reaches that bridge through WebKitGTK's remote inspector
+(WEBKIT_INSPECTOR_HTTP_SERVER), which lets a local process evaluate
+JavaScript inside the app's web views. On attach it disconnects Creality's
+cloud agent, replaces the cloud chat page with a local blank page, and
+installs a small collector, so scene data stays on this machine.
+"""
+from __future__ import annotations
+
+import base64
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any
+
+import websocket
+from mcp.server.mcpserver import Image, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
+
+PORT = int(os.environ.get("CREALITY_LIVE_INSPECTOR_PORT", "9230"))
+APP = os.environ.get("CREALITY_LIVE_APP") or shutil.which("crealityprint") or "crealityprint"
+ALLOW_PRINTER = os.environ.get("CREALITY_LIVE_ALLOW_PRINTER") == "1"
+CACHE = Path(os.environ.get("CREALITY_LIVE_CACHE") or Path.home() / ".cache" / "creality-live-mcp")
+
+MARK = "claude-live:"
+CLOUD_RE = re.compile(r"^https://cxagent(-dev)?\.crealitycloud\.(com|cn)(/|\?|$)")
+
+# Actions that reach the physical printer. Refused unless CREALITY_LIVE_ALLOW_PRINTER=1.
+PRINTER_ACTIONS = {
+    "send_to_printer", "send_print", "print_control", "move_print_head",
+    "PAUSE_PRINTING", "RESUME_PRINTING", "STOP_PRINTING",
+    "ai_send_card_open", "ai_send_card_select_plate", "ai_send_card_auto_match",
+    "ai_send_card_update_mapping", "ai_send_card_apply_mapping", "ai_send_apply_process_intent",
+    "ai_send_card_send_only", "ai_send_card_start_print", "ai_send_card_cancel", "ai_send_card_retry",
+}
+# Commands that talk to Creality's cloud agent or account. Always refused.
+CLOUD_ACTIONS = {
+    "connect_cxagent", "cxagent_chat", "cxagent_confirm_task", "cxagent_list_sessions",
+    "cxagent_get_task", "cxagent_billing_me", "sagent_mqtt_publish", "open_login_dialog",
+    "get_webrtc_local_param", "capture_mjpeg_frame", "forward_device_detail",
+}
+SLICE_ACTIONS = {"start_slice", "run_slice"}
+INTERIM = {"start_slice", "slice_started", "slice_progress", "tool_progress", "cxagent_status", "web_log"}
+
+READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)
+CHANGES_APP = ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False)
+STARTS_APP = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False)
+
+_lock = threading.Lock()
+_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+mcp = MCPServer(
+    "creality-live-mcp",
+    version="0.1.0",
+    instructions=(
+        "Live control of the running Creality Print window. Call live_status first; if the app is not "
+        "running use live_launch, and if the AI panel is not open ask the user to click the green mascot "
+        "button at the bottom-right of the 3D view once. Use live_actions to see what the app can do, "
+        "live_call to do it, live_state to read the scene, and live_screenshot to look at the window. "
+        "Actions that reach the physical printer are refused unless the user enabled them."
+    ),
+)
+
+
+# ---------------------------------------------------------------- inspector
+
+class Page:
+    """One WebKit remote-inspector connection to a web view."""
+
+    def __init__(self, socket_path: str, timeout: float = 10):
+        self.ws = websocket.create_connection(f"ws://127.0.0.1:{PORT}{socket_path}", timeout=timeout)
+        self.target: str | None = None
+        self._id = 0
+        while self.target is None:
+            self._pump(json.loads(self.ws.recv()))
+
+    def __enter__(self) -> "Page":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        try:
+            self.ws.close()
+        except Exception:
+            pass
+
+    def _pump(self, msg: dict) -> dict | None:
+        method = msg.get("method")
+        if method == "Target.targetCreated":
+            self.target = msg["params"]["targetInfo"]["targetId"]
+        elif method == "Target.didCommitProvisionalTarget":
+            self.target = msg["params"]["newTargetId"]
+        elif method == "Target.dispatchMessageFromTarget":
+            return json.loads(msg["params"]["message"])
+        return None
+
+    def eval(self, expr: str) -> Any:
+        self._id += 1
+        inner = {"id": self._id, "method": "Runtime.evaluate",
+                 "params": {"expression": expr, "returnByValue": True}}
+        self.ws.send(json.dumps({"id": 10_000 + self._id, "method": "Target.sendMessageToTarget",
+                                 "params": {"targetId": self.target, "message": json.dumps(inner)}}))
+        while True:
+            reply = self._pump(json.loads(self.ws.recv()))
+            if reply is None or reply.get("id") != self._id:
+                continue
+            if "error" in reply:
+                raise RuntimeError(f"inspector error: {reply['error']}")
+            res = reply["result"]
+            if res.get("wasThrown"):
+                raise RuntimeError(f"JavaScript error: {res['result'].get('description')}")
+            return res["result"].get("value")
+
+
+def _inspector_up() -> bool:
+    try:
+        _opener.open(f"http://127.0.0.1:{PORT}/", timeout=2).close()
+        return True
+    except OSError:
+        return False
+
+
+def _targets() -> list[dict]:
+    try:
+        body = _opener.open(f"http://127.0.0.1:{PORT}/", timeout=3).read().decode("utf-8", "replace")
+    except OSError:
+        if _app_pids():
+            raise ToolError(
+                "Creality Print is running, but without the WebKit inspector, so it cannot be controlled. "
+                "Ask the user to save their work and close it, then call live_launch.")
+        raise ToolError("Creality Print is not running. Call live_launch.")
+    out = []
+    for m in re.finditer(r'class="targeturl">(.*?)</div>.*?(/socket/\d+/\d+/WebPage)', body, re.S):
+        out.append({"url": html.unescape(m.group(1)), "socket": m.group(2)})
+    return out
+
+
+# ---------------------------------------------------------------- page scripts
+
+TAKEOVER_JS = """(function(){
+  try { window.wx.postMessage(JSON.stringify({command:"disconnect_cxagent",data:{}})); } catch (e) {}
+  window.handleSlicerEvent = function(){};
+  window.name = %s + location.href;
+  location.replace("about:blank");
+  return "ok";
+})()""" % json.dumps(MARK)
+
+PROBE_JS = """(function(){
+  window.__probe = 0;
+  window.handleSlicerEvent = function(){ window.__probe++; };
+  window.wx.postMessage(JSON.stringify({command:"get_cxagent_status",data:{}}));
+  return "ok";
+})()"""
+
+INSTALL_JS = """(function(){
+  if (window.__cc && window.__cc.v === 1) return "ok";
+  var cc = window.__cc = {v:1, seq:0, ev:[], state:null, warnings:null};
+  window.handleSlicerEvent = function(m){
+    try {
+      if (!m || typeof m !== "object") return;
+      var c = m.command, d = m.data;
+      if (c === "gateway_user" || c === "update_devices") return;   // account token / device list: never kept
+      var rid = (d && typeof d === "object" && !Array.isArray(d)) ? d.request_id : null;
+      if (c === "slicer_state" && !rid) { cc.state = d; return; }
+      if (c === "scene_warnings") { cc.warnings = d; return; }
+      cc.ev.push({seq: ++cc.seq, command: c, data: d});
+      if (cc.ev.length > 300) cc.ev.splice(0, 100);
+    } catch (e) {}
+  };
+  window.applyThemeFromCpp = function(){};
+  window.applyEditionFromCpp = function(){};
+  document.title = "Claude live control";
+  var b = document.body;
+  b.textContent = "";
+  b.style.cssText = "margin:0;padding:14px;background:#17191c;color:#d8dbe0;font:13px/1.45 system-ui,sans-serif";
+  var h = document.createElement("div");
+  h.textContent = "Claude live control";
+  h.style.cssText = "font-size:15px;font-weight:600;color:#fff;margin-bottom:4px";
+  var n = document.createElement("div");
+  n.textContent = "Creality's cloud assistant is disconnected while Claude is attached. Actions Claude runs appear below.";
+  n.style.cssText = "color:#8b919a;margin-bottom:12px";
+  var log = document.createElement("div");
+  log.style.cssText = "font:12px/1.5 ui-monospace,monospace;white-space:pre-wrap;word-break:break-word";
+  b.appendChild(h); b.appendChild(n); b.appendChild(log);
+  cc.log = function(text, color){
+    var row = document.createElement("div");
+    row.textContent = new Date().toTimeString().slice(0,8) + "  " + text;
+    if (color) row.style.color = color;
+    log.appendChild(row);
+    while (log.childNodes.length > 200) log.removeChild(log.firstChild);
+    window.scrollTo(0, document.body.scrollHeight);
+  };
+  cc.log("attached", "#56df3d");
+  window.wx.postMessage(JSON.stringify({command:"chat_ready",data:{}}));
+  return "ok";
+})()"""
+
+
+def _chat_socket() -> str:
+    """Find the AI panel's web view, taking it over from the cloud page if needed."""
+    targets = _targets()
+    blanks = [t for t in targets if t["url"] == "about:blank"]
+    for t in blanks:
+        with Page(t["socket"]) as p:
+            if str(p.eval("window.name") or "").startswith(MARK) or p.eval("!!(window.__cc)"):
+                p.eval(INSTALL_JS)
+                return t["socket"]
+    for t in targets:
+        if CLOUD_RE.match(t["url"]):
+            CACHE.mkdir(parents=True, exist_ok=True)
+            (CACHE / "chat_url.txt").write_text(t["url"])
+            with Page(t["socket"]) as p:
+                p.eval(TAKEOVER_JS)
+            deadline = time.time() + 8
+            while time.time() < deadline:
+                time.sleep(0.4)
+                try:
+                    with Page(t["socket"], timeout=4) as p:
+                        if p.eval("location.href") == "about:blank":
+                            p.eval(INSTALL_JS)
+                            return t["socket"]
+                except Exception:
+                    continue
+            raise ToolError("Took over the AI panel but its page did not settle; try again.")
+    # A blank page left by an earlier server whose marker was lost: find it by probing the bridge.
+    for t in blanks:
+        with Page(t["socket"]) as p:
+            if p.eval("typeof (window.wx && window.wx.postMessage)") != "function":
+                continue
+            p.eval(PROBE_JS)
+            time.sleep(0.5)
+            if p.eval("window.__probe") and p.eval("window.__probe > 0"):
+                p.eval("window.name = %s" % json.dumps(MARK))
+                p.eval(INSTALL_JS)
+                return t["socket"]
+    raise ToolError(
+        "Creality Print is running, but its AI panel is not open. Ask the user to click the green mascot "
+        "button at the bottom-right of the 3D view once (no need to accept the AI terms), then retry.")
+
+
+# ---------------------------------------------------------------- bridge calls
+
+def _terminal(action: str, rid: str, events: list[dict], elapsed: float) -> dict | None:
+    slicing = action in SLICE_ACTIONS
+    loose = []
+    for e in events:
+        c, d = e.get("command", ""), e.get("data")
+        mine = isinstance(d, dict) and d.get("request_id") == rid
+        if mine:
+            if d.get("success") is False or d.get("error") not in (None, False, ""):
+                return e
+            if slicing:
+                if c.startswith("slice_") and c not in INTERIM:
+                    return e
+            elif c not in INTERIM:
+                return e
+        elif c == "error":
+            return e
+        elif c not in INTERIM and not (isinstance(d, dict) and d.get("request_id")):
+            loose.append(e)
+    if loose and not slicing and elapsed > 2.0:
+        return loose[0]
+    return None
+
+
+def _save_data_urls(value: Any, stem: str, counter: list[int]) -> Any:
+    if isinstance(value, dict):
+        return {k: _save_data_urls(v, stem, counter) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_save_data_urls(v, stem, counter) for v in value]
+    if isinstance(value, str) and value.startswith("data:image/"):
+        m = re.match(r"data:image/(\w+);base64,(.*)", value, re.S)
+        if not m:
+            return value
+        counter[0] += 1
+        out = CACHE / "images"
+        out.mkdir(parents=True, exist_ok=True)
+        path = out / f"{stem}-{counter[0]}.{m.group(1).replace('jpeg', 'jpg')}"
+        path.write_bytes(base64.b64decode(m.group(2)))
+        return f"[image saved to {path}]"
+    return value
+
+
+def _call(action: str, args: dict | None, timeout: float, expect: str | None = None) -> dict:
+    data = dict(args or {})
+    rid = str(data.setdefault("request_id", "claude-" + uuid.uuid4().hex[:10]))
+    shown = {k: v for k, v in data.items() if k != "request_id"}
+    label = action + (" " + json.dumps(shown, ensure_ascii=False)[:160] if shown else "")
+    msg = json.dumps({"command": action, "data": data})
+    with _lock, Page(_chat_socket()) as p:
+        seq0 = p.eval("(function(){var cc=window.__cc,s=cc.seq;cc.log(%s);"
+                      "window.wx.postMessage(JSON.stringify(%s));return s;})()" % (json.dumps("> " + label), msg))
+        t0 = time.time()
+        while True:
+            events = json.loads(p.eval(
+                "JSON.stringify(window.__cc.ev.filter(function(e){return e.seq>%d}))" % seq0))
+            elapsed = time.time() - t0
+            done = None
+            if expect:
+                done = next((e for e in events if e.get("command") == expect), None)
+            done = done or _terminal(action, rid, events, elapsed)
+            if done or elapsed > timeout:
+                break
+            time.sleep(0.25)
+        if done is None:
+            p.eval("window.__cc.log(%s,'#e0a030')" % json.dumps("? " + action + ": no reply"))
+            return {"ok": None, "timed_out": True, "action": action,
+                    "note": f"No final reply within {timeout:g}s; the action may still be running.",
+                    "events": [e.get("command") for e in events]}
+        d = done.get("data")
+        failed = done.get("command") == "error" or (
+            isinstance(d, dict) and (d.get("success") is False or d.get("error") not in (None, False, "")))
+        p.eval("window.__cc.log(%s,%s)" % (
+            json.dumps(("x " if failed else "ok ") + action
+                       + (": " + str(d.get("message"))[:120] if isinstance(d, dict) and d.get("message") else "")),
+            json.dumps("#ff6b5e" if failed else "#56df3d")))
+    return {"ok": not failed, "action": action, "reply": done.get("command"),
+            "data": _save_data_urls(d, rid, [0])}
+
+
+def _dump(value: Any, limit: int = 60_000) -> str:
+    text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    if len(text) > limit:
+        text = text[:limit] + f"\n... [truncated, {len(text) - limit} more characters]"
+    return text
+
+
+# ---------------------------------------------------------------- windows
+
+def _app_pids() -> list[int]:
+    r = subprocess.run(["pgrep", "-f", "/bin/CrealityPrint"], capture_output=True, text=True)
+    return [int(x) for x in r.stdout.split()]
+
+
+def _windows() -> list[dict]:
+    out = []
+    for pid in _app_pids():
+        r = subprocess.run(["xdotool", "search", "--onlyvisible", "--pid", str(pid)],
+                           capture_output=True, text=True)
+        for wid in r.stdout.split():
+            name = subprocess.run(["xdotool", "getwindowname", wid], capture_output=True, text=True).stdout.strip()
+            geo = subprocess.run(["xdotool", "getwindowgeometry", wid], capture_output=True, text=True).stdout
+            m = re.search(r"Geometry: (\d+)x(\d+)", geo)
+            w, h = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+            if w > 1 and h > 1:
+                out.append({"id": int(wid), "title": name, "width": w, "height": h})
+    return sorted(out, key=lambda x: -x["width"] * x["height"])
+
+
+# ---------------------------------------------------------------- tools
+
+@mcp.tool(annotations=READ_ONLY)
+def live_status() -> str:
+    """Report whether Creality Print is running, controllable, and attached, and list its open windows
+    (dialogs show up here as extra windows)."""
+    status: dict[str, Any] = {"app_running": bool(_app_pids()), "inspector": _inspector_up(),
+                              "printer_actions_enabled": ALLOW_PRINTER}
+    if status["inspector"]:
+        try:
+            with _lock:
+                _chat_socket()
+            status["attached"] = True
+        except ToolError as e:
+            status["attached"] = False
+            status["hint"] = str(e)
+        status["windows"] = _windows()
+    elif status["app_running"]:
+        status["hint"] = ("Running without the inspector. Ask the user to save and close it, "
+                          "then call live_launch.")
+    else:
+        status["hint"] = "Not running. Call live_launch."
+    return _dump(status)
+
+
+@mcp.tool(annotations=STARTS_APP)
+def live_launch(file: str | None = None) -> str:
+    """Start Creality Print with live control enabled, optionally opening a project or model file.
+    Does nothing if it is already running with control enabled; never closes a running instance."""
+    if _inspector_up():
+        return "Creality Print is already running with live control enabled."
+    if _app_pids():
+        raise ToolError("Creality Print is already running without live control. Ask the user to save "
+                        "their work and close it, then call live_launch again.")
+    args = [APP]
+    if file:
+        path = Path(file).expanduser().resolve()
+        if not path.is_file():
+            raise ToolError(f"File not found: {path}")
+        args.append(str(path))
+    CACHE.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, WEBKIT_INSPECTOR_HTTP_SERVER=f"127.0.0.1:{PORT}")
+    with open(CACHE / "app.log", "ab") as log:
+        subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                         start_new_session=True)
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        if _inspector_up():
+            return ("Creality Print started with live control enabled. The AI panel must be opened once: "
+                    "ask the user to click the green mascot button at the bottom-right of the 3D view.")
+        time.sleep(1)
+    raise ToolError(f"Creality Print did not come up within 60s; see {CACHE / 'app.log'}.")
+
+
+@mcp.tool(annotations=READ_ONLY)
+def live_actions(filter: str = "", detail: bool = False) -> str:
+    """List the actions the running app accepts through live_call, as reported by the app itself.
+    `filter` keeps actions whose id or description contains the text; `detail` adds parameter docs."""
+    res = _call("get_action_list", None, 8, expect="action_list")
+    actions = res.get("data") if isinstance(res.get("data"), list) else []
+    if not actions:
+        raise ToolError("The app did not return its action list.")
+    needle = filter.lower()
+    lines = []
+    for a in actions:
+        if needle and needle not in a["id"].lower() and needle not in a.get("description", "").lower():
+            continue
+        gated = " [printer: disabled]" if a["id"] in PRINTER_ACTIONS and not ALLOW_PRINTER else ""
+        if detail:
+            lines.append(f"{a['id']}{gated}: {a.get('description', '')}")
+            for p in a.get("params", []):
+                req = "required" if p.get("required") else f"default {p.get('default')!r}"
+                lines.append(f"    {p['name']} ({p.get('type')}, {req}): {p.get('description', '')}")
+        else:
+            params = ", ".join(p["name"] + ("*" if p.get("required") else "") for p in a.get("params", []))
+            lines.append(f"{a['id']}({params}){gated}")
+    extra = "Also accepted: new_project, reset_config, get_slice_result, dismiss_notifications."
+    return "\n".join(lines) + ("\n" + extra if not needle else "")
+
+
+@mcp.tool(annotations=CHANGES_APP)
+def live_call(action: str, args: dict[str, Any] | None = None, timeout_s: float = 30) -> str:
+    """Run one action in the live Creality Print window and return the app's reply.
+    Use live_actions for names and parameters. Slicing waits for completion, so give start_slice a
+    longer timeout_s (e.g. 300). Images in replies are saved to disk and returned as file paths."""
+    if action in CLOUD_ACTIONS:
+        raise ToolError(f"'{action}' talks to Creality's cloud agent or account and is not available.")
+    if action in PRINTER_ACTIONS and not ALLOW_PRINTER:
+        raise ToolError(f"'{action}' reaches the physical printer and is disabled. The user can enable "
+                        "printer actions by setting CREALITY_LIVE_ALLOW_PRINTER=1 for this server.")
+    return _dump(_call(action, args, max(1.0, timeout_s)))
+
+
+@mcp.tool(annotations=READ_ONLY)
+def live_state(full: bool = False) -> str:
+    """Read the current scene: presets, plates, objects with size and position, warnings and the
+    latest slice result. `full` returns everything the app reports instead of a summary."""
+    res = _call("get_slicer_state", None, 15)
+    data = res.get("data")
+    if not isinstance(data, dict) or "state" not in data:
+        return _dump(res)
+    if full:
+        return _dump(data)
+    s = data["state"]
+    plate = s.get("current_plate") or {}
+    keep_obj = ("name", "object_index", "plate_index", "dimensions", "position", "rotation", "scale",
+                "printable", "extruder_id", "is_watertight", "instance_count", "volume")
+    summary = {
+        "tab": s.get("current_tab"),
+        "printer_preset": s.get("current_printer_preset"),
+        "process_preset": s.get("current_print_preset"),
+        "filament_preset": s.get("current_filament_preset"),
+        "filaments": s.get("filaments"),
+        "plate_size": s.get("plate_size"),
+        "plate_count": s.get("plate_count"),
+        "current_plate_index": s.get("current_plate_index"),
+        "model_count": s.get("model_count"),
+        "objects": [{k: o[k] for k in keep_obj if k in o} for o in s.get("objects", [])],
+        "current_plate": {k: plate.get(k) for k in (
+            "can_slice", "slice_result_valid", "estimated_time_s", "filament_weight_g",
+            "filament_used_mm", "total_layer_count", "warnings")},
+        "issues": [{"blocking": i.get("blocking"), "description": i.get("description")}
+                   for i in s.get("precheck_issues", [])],
+        "plate_validation": data.get("current_plate_validation"),
+    }
+    return _dump(summary)
+
+
+@mcp.tool(annotations=READ_ONLY)
+def live_screenshot(window_id: int | None = None, max_width: int = 1600) -> Image:
+    """Capture a Creality Print window as an image (the main window by default; pass a window id from
+    live_status to capture a dialog). Works even when the window is covered by other windows."""
+    wins = _windows()
+    if not wins:
+        raise ToolError("No visible Creality Print window (it may be minimised or on another workspace).")
+    ids = {w["id"] for w in wins}
+    wid = window_id if window_id is not None else wins[0]["id"]
+    if wid not in ids:
+        raise ToolError(f"Window {wid} does not belong to Creality Print. Known: {sorted(ids)}")
+    r = subprocess.run(["import", "-window", str(wid), "-resize", f"{max(200, max_width)}x>", "png:-"],
+                       capture_output=True)
+    if r.returncode != 0 or not r.stdout:
+        raise ToolError("Screenshot failed: " + r.stderr.decode("utf-8", "replace")[:300])
+    return Image(data=r.stdout, format="png")
+
+
+@mcp.tool(annotations=CHANGES_APP)
+def live_release() -> str:
+    """Detach and give the AI panel back to Creality's own assistant page."""
+    url_file = CACHE / "chat_url.txt"
+    with _lock:
+        for t in _targets():
+            if t["url"] != "about:blank":
+                continue
+            with Page(t["socket"]) as p:
+                name = str(p.eval("window.name") or "")
+                if not (name.startswith(MARK) or p.eval("!!(window.__cc)")):
+                    continue
+                url = name[len(MARK):] if name.startswith(MARK) else ""
+                if not CLOUD_RE.match(url) and url_file.is_file():
+                    url = url_file.read_text().strip()
+                if not CLOUD_RE.match(url):
+                    url = "https://cxagent.crealitycloud.com/"
+                p.eval("window.name='';location.replace(%s);'ok'" % json.dumps(url))
+                return "Released. The AI panel is loading Creality's assistant page again."
+    return "Nothing to release: the AI panel is not under Claude's control."
+
+
+def main() -> None:
+    mcp.run()
+
+
+if __name__ == "__main__":
+    main()
