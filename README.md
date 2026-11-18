@@ -30,15 +30,23 @@ uv pip install --python .venv/bin/python -e .
 claude mcp add --scope user creality-live -- "$PWD/.venv/bin/python" "$PWD/server.py"
 ```
 
-Also needed on the system: `xdotool` and ImageMagick (`import`) for window listing and screenshots.
+Also needed on the system: `xdotool`, `xwininfo` and ImageMagick (`import`), for window listing,
+screenshots and opening the AI panel. X11 only.
 
 ## Use
 
-1. Start the app through the `live_launch` tool, or yourself with
-   `WEBKIT_INSPECTOR_HTTP_SERVER=127.0.0.1:9230 crealityprint`. An instance started without that
-   variable cannot be controlled.
-2. Click the green mascot button at the bottom-right of the 3D view once per app launch. This creates
-   the AI panel. You do not need to accept the AI terms.
+Start the app through the `live_launch` tool, or yourself with
+
+```sh
+WEBKIT_INSPECTOR_HTTP_SERVER=127.0.0.1:9230 GDK_CORE_DEVICE_EVENTS=1 crealityprint
+```
+
+An instance started without the first variable cannot be controlled.
+
+The app only creates its AI panel when the green mascot button in the 3D view is pressed. The server
+presses it on first use with synthetic X events sent to the 3D view's own window, so the mouse pointer
+does not move; this needs the second variable and the Prepare tab to be showing. If that fails, click
+the mascot yourself once. You do not need to accept the AI terms.
 
 | Tool | Purpose |
 |---|---|
@@ -57,13 +65,16 @@ Also needed on the system: `xdotool` and ImageMagick (`import`) for window listi
 |---|---|---|
 | `CREALITY_LIVE_INSPECTOR_PORT` | `9230` | Inspector port |
 | `CREALITY_LIVE_APP` | `crealityprint` on `PATH` | Command that starts Creality Print |
-| `CREALITY_LIVE_ALLOW_PRINTER` | unset | Set to `1` to allow actions that reach the physical printer |
+| `CREALITY_LIVE_PRINTER` | `confirm` | Actions that reach the physical printer: `confirm` asks you first, `allow` runs them without asking, `off` refuses them |
 | `CREALITY_LIVE_CACHE` | `~/.cache/creality-live-mcp` | App log, captured images, saved panel URL |
 
 ## Safety and privacy
 
-- Actions that reach the physical printer (send print, pause/stop, move print head) are refused
-  unless `CREALITY_LIVE_ALLOW_PRINTER=1`.
+- Actions that reach the physical printer (send print, pause/resume/stop, move print head) first
+  show a confirmation prompt in your MCP client (an MCP elicitation), with the target printer, the
+  plate contents, the estimated time and the filament. Nothing is sent unless you accept. A client
+  that cannot show the prompt gets a refusal. `send_to_printer` starts the print immediately once
+  accepted; the app itself asks nothing.
 - Commands that talk to Creality's cloud agent or account are always refused.
 - Opening the AI panel makes the app contact Creality's cloud before this server attaches, so there
   is a short window in which the cloud agent can see the scene.

@@ -17,6 +17,7 @@ installs a small collector, so scene data stays on this machine.
 from __future__ import annotations
 
 import base64
+import ctypes
 import html
 import ipaddress
 import json
@@ -31,26 +32,39 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+import anyio.to_thread
 import websocket
-from mcp.server.mcpserver import Image, MCPServer
+from mcp.server.mcpserver import Context, Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
+from pydantic import BaseModel, Field
 
 PORT = int(os.environ.get("CREALITY_LIVE_INSPECTOR_PORT", "9230"))
 APP = os.environ.get("CREALITY_LIVE_APP") or shutil.which("crealityprint") or "crealityprint"
-ALLOW_PRINTER = os.environ.get("CREALITY_LIVE_ALLOW_PRINTER") == "1"
+# What to do with actions that reach the physical printer:
+#   confirm (default)  ask the user in the MCP client before each one
+#   allow              run them without asking
+#   off                refuse them
+PRINTER_MODE = os.environ.get("CREALITY_LIVE_PRINTER", "confirm").strip().lower()
+if PRINTER_MODE not in ("confirm", "allow", "off"):
+    PRINTER_MODE = "off"
 CACHE = Path(os.environ.get("CREALITY_LIVE_CACHE") or Path.home() / ".cache" / "creality-live-mcp")
 
 MARK = "claude-live:"
 CLOUD_RE = re.compile(r"^https://cxagent(-dev)?\.crealitycloud\.(com|cn)(/|\?|$)")
 
-# Actions that reach the physical printer. Refused unless CREALITY_LIVE_ALLOW_PRINTER=1.
+# Actions that make the physical printer do something. Each one needs the user's confirmation.
 PRINTER_ACTIONS = {
     "send_to_printer", "send_print", "print_control", "move_print_head",
     "PAUSE_PRINTING", "RESUME_PRINTING", "STOP_PRINTING",
+    "ai_send_card_send_only", "ai_send_card_start_print", "ai_send_card_retry",
+}
+# Send-workflow steps that only prepare a send (plate choice, filament mapping). Refused only
+# when printer actions are off.
+PRINTER_PREP_ACTIONS = {
     "ai_send_card_open", "ai_send_card_select_plate", "ai_send_card_auto_match",
     "ai_send_card_update_mapping", "ai_send_card_apply_mapping", "ai_send_apply_process_intent",
-    "ai_send_card_send_only", "ai_send_card_start_print", "ai_send_card_cancel", "ai_send_card_retry",
+    "ai_send_card_cancel",
 }
 # Commands that talk to Creality's cloud agent or account. Always refused.
 CLOUD_ACTIONS = {
@@ -73,11 +87,11 @@ mcp = MCPServer(
     version="0.1.0",
     instructions=(
         "Live control of the running Creality Print window. Call live_status first; if the app is not "
-        "running use live_launch, and if the AI panel is not open ask the user to click the green mascot "
-        "button at the bottom-right of the 3D view once. Use live_actions to see what the app can do, "
+        "running use live_launch. Use live_actions to see what the app can do, "
         "live_call to do it, live_state to read the scene, live_screenshot to look at the window, and "
         "live_camera to look at the printer bed. "
-        "Actions that reach the physical printer are refused unless the user enabled them."
+        "Actions that reach the physical printer (send_to_printer, print_control, move_print_head) "
+        "show the user a confirmation prompt first; if they decline, do not retry without asking them."
     ),
 )
 
@@ -215,7 +229,7 @@ INSTALL_JS = """(function(){
 })()"""
 
 
-def _chat_socket() -> str:
+def _find_chat_socket() -> str | None:
     """Find the AI panel's web view, taking it over from the cloud page if needed."""
     targets = _targets()
     blanks = [t for t in targets if t["url"] == "about:blank"]
@@ -252,9 +266,23 @@ def _chat_socket() -> str:
                 p.eval("window.name = %s" % json.dumps(MARK))
                 p.eval(INSTALL_JS)
                 return t["socket"]
-    raise ToolError(
-        "Creality Print is running, but its AI panel is not open. Ask the user to click the green mascot "
-        "button at the bottom-right of the 3D view once (no need to accept the AI terms), then retry.")
+    return None
+
+
+def _chat_socket() -> str:
+    """The AI panel's web view. Opens the panel if the app has not created it yet."""
+    sock = _find_chat_socket()
+    if sock is None and _press_ai_button():
+        deadline = time.time() + 10
+        while sock is None and time.time() < deadline:
+            time.sleep(0.4)
+            sock = _find_chat_socket()
+    if sock is None:
+        raise ToolError(
+            "Creality Print is running, but its AI panel is not open and could not be opened automatically. "
+            "Ask the user to switch to the Prepare tab and click the green mascot button at the bottom-right "
+            "of the 3D view once (no need to accept the AI terms), then retry.")
+    return sock
 
 
 # ---------------------------------------------------------------- bridge calls
@@ -347,8 +375,9 @@ def _dump(value: Any, limit: int = 60_000) -> str:
 # ---------------------------------------------------------------- windows
 
 def _app_pids() -> list[int]:
-    r = subprocess.run(["pgrep", "-f", "/bin/CrealityPrint"], capture_output=True, text=True)
-    return [int(x) for x in r.stdout.split()]
+    r = subprocess.run(["ps", "-C", "CrealityPrint", "-o", "pid=,stat="], capture_output=True, text=True)
+    rows = [line.split() for line in r.stdout.splitlines()]
+    return [int(row[0]) for row in rows if len(row) == 2 and not row[1].startswith("Z")]
 
 
 def _windows() -> list[dict]:
@@ -366,6 +395,117 @@ def _windows() -> list[dict]:
     return sorted(out, key=lambda x: -x["width"] * x["height"])
 
 
+# ---------------------------------------------------------------- opening the AI panel
+#
+# The app only creates the AI panel when its floating mascot button in the 3D view is pressed.
+# The button is pressed here with synthetic X events sent to the 3D view's own window, so the
+# real pointer never moves and the window does not need focus. GTK only accepts such events
+# when the app runs with GDK_CORE_DEVICE_EVENTS=1, which live_launch sets.
+
+class _XButtonEvent(ctypes.Structure):  # XMotionEvent shares this layout
+    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p), ("window", ctypes.c_ulong), ("root", ctypes.c_ulong),
+                ("subwindow", ctypes.c_ulong), ("time", ctypes.c_ulong),
+                ("x", ctypes.c_int), ("y", ctypes.c_int), ("x_root", ctypes.c_int), ("y_root", ctypes.c_int),
+                ("state", ctypes.c_uint), ("button", ctypes.c_uint), ("same_screen", ctypes.c_int)]
+
+
+class _XEvent(ctypes.Union):
+    _fields_ = [("b", _XButtonEvent), ("pad", ctypes.c_long * 24)]
+
+
+def _synthetic_click(win: int, x: int, y: int) -> None:
+    X = ctypes.CDLL("libX11.so.6")
+    X.XOpenDisplay.restype = ctypes.c_void_p
+    X.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    X.XDefaultRootWindow.restype = ctypes.c_ulong
+    X.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    X.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long,
+                             ctypes.POINTER(_XEvent)]
+    X.XTranslateCoordinates.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulong)]
+    X.XFlush.argtypes = [ctypes.c_void_p]
+    X.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    d = X.XOpenDisplay(None)
+    if not d:
+        raise OSError("cannot open X display")
+    try:
+        root = X.XDefaultRootWindow(d)
+        rx, ry, child = ctypes.c_int(), ctypes.c_int(), ctypes.c_ulong()
+        X.XTranslateCoordinates(d, win, root, x, y, ctypes.byref(rx), ctypes.byref(ry), ctypes.byref(child))
+
+        def send(kind: int, mask: int, state: int, button: int, pause: float) -> None:
+            e = _XEvent()
+            b = e.b
+            b.type, b.display, b.window, b.root, b.same_screen = kind, d, win, root, 1
+            b.x, b.y, b.x_root, b.y_root, b.state, b.button = x, y, rx.value, ry.value, state, button
+            X.XSendEvent(d, win, 1, mask, ctypes.byref(e))
+            X.XFlush(d)
+            time.sleep(pause)
+
+        send(6, 1 << 6, 0, 0, 0.25)        # MotionNotify, twice so the button registers the hover
+        send(6, 1 << 6, 0, 0, 0.25)
+        send(4, 1 << 2, 0, 1, 0.2)         # ButtonPress
+        send(5, 1 << 3, 1 << 8, 1, 0.2)    # ButtonRelease
+    finally:
+        X.XCloseDisplay(d)
+
+
+def _canvas_window() -> tuple[int, int, int] | None:
+    """The 3D view: the largest child window of the main window. Returns (id, width, height)."""
+    wins = _windows()
+    if not wins:
+        return None
+    r = subprocess.run(["xwininfo", "-id", str(wins[0]["id"]), "-children"], capture_output=True, text=True)
+    kids = [(int(m.group(2)) * int(m.group(3)), int(m.group(1), 16), int(m.group(2)), int(m.group(3)))
+            for m in re.finditer(r"^\s+(0x[0-9a-f]+) .*?\s(\d+)x(\d+)[+-]", r.stdout, re.M)]
+    if not kids:
+        return None
+    _, wid, w, h = max(kids)
+    return (wid, w, h) if w > 300 and h > 300 else None
+
+
+def _mascot_at(win: int, x: int, y: int) -> bool:
+    """Whether the green mascot is drawn around (x, y), so a stray click never lands elsewhere."""
+    r = subprocess.run(["import", "-window", str(win), "-crop", f"48x48+{x - 24}+{y - 24}", "+repage",
+                        "-depth", "8", "rgb:-"], capture_output=True)
+    px = r.stdout
+    green = sum(1 for i in range(0, len(px) - 2, 3) if px[i] < 90 and px[i + 1] > 150 and px[i + 2] < 150)
+    return r.returncode == 0 and green >= 20
+
+
+def _mascot_candidates(w: int, h: int) -> list[tuple[int, int]]:
+    spots = []
+    try:  # a position the user dragged the button to
+        for conf in sorted(Path.home().glob(".config/Creality/Creality Print/*/Creality.conf"), reverse=True):
+            pro = json.loads(conf.read_text()).get("pro_mode") or {}
+            if str(pro.get("ai_chat_float_pos_user_override")).lower() in ("1", "true"):
+                spots.append((int(float(pro["ai_chat_float_pos_x"])) + 32,
+                              int(float(pro["ai_chat_float_pos_y"])) + 32))
+            break
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    spots.append((w - 39, h - 128))        # the default spot, above the Slice button
+    return [(x, y) for x, y in spots if 24 <= x <= w - 24 and 24 <= y <= h - 24]
+
+
+def _press_ai_button() -> bool:
+    """Press the mascot button in the 3D view. Returns whether a press was sent."""
+    try:
+        canvas = _canvas_window()
+        if not canvas:
+            return False
+        wid, w, h = canvas
+        for x, y in _mascot_candidates(w, h):
+            if _mascot_at(wid, x, y):
+                _synthetic_click(wid, x, y)
+                return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
 # ---------------------------------------------------------------- tools
 
 @mcp.tool(annotations=READ_ONLY)
@@ -373,12 +513,13 @@ def live_status() -> str:
     """Report whether Creality Print is running, controllable, and attached, and list its open windows
     (dialogs show up here as extra windows)."""
     status: dict[str, Any] = {"app_running": bool(_app_pids()), "inspector": _inspector_up(),
-                              "printer_actions_enabled": ALLOW_PRINTER}
+                              "printer_actions": PRINTER_MODE}
     if status["inspector"]:
         try:
             with _lock:
-                _chat_socket()
-            status["attached"] = True
+                status["attached"] = _find_chat_socket() is not None
+            if not status["attached"]:
+                status["hint"] = "The AI panel is not open yet; it is opened automatically on first use."
         except ToolError as e:
             status["attached"] = False
             status["hint"] = str(e)
@@ -407,15 +548,15 @@ def live_launch(file: str | None = None) -> str:
             raise ToolError(f"File not found: {path}")
         args.append(str(path))
     CACHE.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, WEBKIT_INSPECTOR_HTTP_SERVER=f"127.0.0.1:{PORT}")
+    # GDK_CORE_DEVICE_EVENTS lets the server press the AI button with synthetic events.
+    env = dict(os.environ, WEBKIT_INSPECTOR_HTTP_SERVER=f"127.0.0.1:{PORT}", GDK_CORE_DEVICE_EVENTS="1")
     with open(CACHE / "app.log", "ab") as log:
         subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                          start_new_session=True)
     deadline = time.time() + 60
     while time.time() < deadline:
         if _inspector_up():
-            return ("Creality Print started with live control enabled. The AI panel must be opened once: "
-                    "ask the user to click the green mascot button at the bottom-right of the 3D view.")
+            return "Creality Print started with live control enabled."
         time.sleep(1)
     raise ToolError(f"Creality Print did not come up within 60s; see {CACHE / 'app.log'}.")
 
@@ -433,7 +574,11 @@ def live_actions(filter: str = "", detail: bool = False) -> str:
     for a in actions:
         if needle and needle not in a["id"].lower() and needle not in a.get("description", "").lower():
             continue
-        gated = " [printer: disabled]" if a["id"] in PRINTER_ACTIONS and not ALLOW_PRINTER else ""
+        gated = ""
+        if a["id"] in PRINTER_ACTIONS | PRINTER_PREP_ACTIONS and PRINTER_MODE == "off":
+            gated = " [printer: disabled]"
+        elif a["id"] in PRINTER_ACTIONS and PRINTER_MODE == "confirm":
+            gated = " [printer: asks the user first]"
         if detail:
             lines.append(f"{a['id']}{gated}: {a.get('description', '')}")
             for p in a.get("params", []):
@@ -446,17 +591,113 @@ def live_actions(filter: str = "", detail: bool = False) -> str:
     return "\n".join(lines) + ("\n" + extra if not needle else "")
 
 
+class Confirmation(BaseModel):
+    confirm: bool = Field(default=True, title="Confirm", description="Leave ticked and accept to go ahead.")
+
+
+def _fmt_time(seconds: Any) -> str:
+    try:
+        m = int(float(seconds)) // 60
+    except (TypeError, ValueError):
+        return "unknown"
+    return f"{m // 60}h {m % 60:02d}m" if m >= 60 else f"{m}m"
+
+
+def _printer_line() -> str:
+    def describe(p: dict) -> str:
+        status = "offline" if not p.get("online") else "idle" if p.get("idle") else "busy"
+        return f"{p.get('name')} ({p.get('model')}, {p.get('ip')}), {status}"
+    try:
+        data = _call("list_printers", {}, 10).get("data")
+        items = data.get("items", []) if isinstance(data, dict) else []
+        cur = next((p for p in items if p.get("is_current")), None)
+        if cur:
+            return "Printer: " + describe(cur)
+        if items:
+            return "Printer: none selected in the app. Known: " + "; ".join(describe(p) for p in items[:4])
+        return "Printer: none found"
+    except Exception:
+        return "Printer: unknown"
+
+
+def _confirm_text(action: str, args: dict[str, Any]) -> str:
+    """What the user is shown before a printer action runs."""
+    shown = {k: v for k, v in args.items() if k != "request_id"}
+    lines = [_printer_line()]
+    verb = str(shown.get("action", "")).lower() if action == "print_control" else {
+        "PAUSE_PRINTING": "pause", "RESUME_PRINTING": "resume", "STOP_PRINTING": "stop"}.get(action)
+    if verb:
+        head = f"Claude wants to {verb} the current print."
+    elif action == "move_print_head":
+        target = ", ".join(f"{k.upper()}={shown[k]}" for k in ("x", "y", "z") if k in shown)
+        head = f"Claude wants to move the print head to {target or '(no target given)'}."
+    else:
+        upload_only = action == "ai_send_card_send_only"
+        head = ("Claude wants to upload the sliced plate to the printer (without starting it)." if upload_only
+                else "Claude wants to send the current plate to the printer and START PRINTING.")
+        try:
+            s = _call("get_slicer_state", None, 15)["data"]["state"]
+            plate = s.get("current_plate") or {}
+            names = ", ".join(str(o.get("name")) for o in s.get("objects", [])[:6]) or "none"
+            lines += [
+                f"Plate {int(s.get('current_plate_index') or 0) + 1} of {s.get('plate_count')}: {names}",
+                f"Estimated time: {_fmt_time(plate.get('estimated_time_s'))}, "
+                f"filament: {plate.get('filament_weight_g')} g",
+                f"Process: {s.get('current_print_preset')}",
+                f"Filament: {s.get('current_filament_preset')}",
+            ]
+            if not plate.get("slice_result_valid"):
+                lines.append("Warning: the plate has no valid slice result.")
+        except Exception:
+            lines.append("Plate details: unavailable")
+        if not upload_only:
+            lines.append("Check that the bed is clear before confirming.")
+    if shown and action not in ("print_control", "move_print_head"):
+        lines.append("Arguments: " + json.dumps(shown, ensure_ascii=False)[:300])
+    return head + "\n\n" + "\n".join(lines)
+
+
+def _panel_log(text: str, color: str = "#e0a030") -> None:
+    try:
+        with _lock, Page(_chat_socket()) as p:
+            p.eval("window.__cc.log(%s,%s)" % (json.dumps(text), json.dumps(color)))
+    except Exception:
+        pass
+
+
+async def _confirm_printer_action(ctx: Context, action: str, args: dict[str, Any]) -> None:
+    """Ask the user, through the MCP client, to approve a printer action. Raises unless they accept."""
+    text = await anyio.to_thread.run_sync(_confirm_text, action, args)
+    await anyio.to_thread.run_sync(_panel_log, f"? {action}: waiting for confirmation in the assistant")
+    try:
+        result = await ctx.elicit(text, Confirmation)
+    except Exception as e:
+        await anyio.to_thread.run_sync(_panel_log, f"x {action}: could not ask for confirmation", "#ff6b5e")
+        raise ToolError(
+            f"'{action}' reaches the physical printer and needs the user's confirmation, but this client "
+            f"could not show a confirmation prompt ({type(e).__name__}). Nothing was sent. The user can set "
+            "CREALITY_LIVE_PRINTER=allow for this server to run printer actions without the prompt.")
+    if result.action != "accept" or not result.data.confirm:
+        await anyio.to_thread.run_sync(_panel_log, f"x {action}: declined by the user", "#ff6b5e")
+        raise ToolError(f"The user did not confirm '{action}'. Nothing was sent to the printer. "
+                        "Do not retry unless the user asks for it.")
+
+
 @mcp.tool(annotations=CHANGES_APP)
-def live_call(action: str, args: dict[str, Any] | None = None, timeout_s: float = 30) -> str:
+async def live_call(ctx: Context, action: str, args: dict[str, Any] | None = None,
+                    timeout_s: float = 30) -> str:
     """Run one action in the live Creality Print window and return the app's reply.
     Use live_actions for names and parameters. Slicing waits for completion, so give start_slice a
-    longer timeout_s (e.g. 300). Images in replies are saved to disk and returned as file paths."""
+    longer timeout_s (e.g. 300). Images in replies are saved to disk and returned as file paths.
+    Actions that reach the physical printer first show the user a confirmation prompt."""
     if action in CLOUD_ACTIONS:
         raise ToolError(f"'{action}' talks to Creality's cloud agent or account and is not available.")
-    if action in PRINTER_ACTIONS and not ALLOW_PRINTER:
-        raise ToolError(f"'{action}' reaches the physical printer and is disabled. The user can enable "
-                        "printer actions by setting CREALITY_LIVE_ALLOW_PRINTER=1 for this server.")
-    return _dump(_call(action, args, max(1.0, timeout_s)))
+    if action in PRINTER_ACTIONS | PRINTER_PREP_ACTIONS and PRINTER_MODE == "off":
+        raise ToolError(f"'{action}' reaches the physical printer and printer actions are turned off "
+                        "(CREALITY_LIVE_PRINTER=off).")
+    if action in PRINTER_ACTIONS and PRINTER_MODE == "confirm":
+        await _confirm_printer_action(ctx, action, dict(args or {}))
+    return _dump(await anyio.to_thread.run_sync(_call, action, args, max(1.0, timeout_s)))
 
 
 @mcp.tool(annotations=READ_ONLY)
