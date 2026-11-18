@@ -3,6 +3,8 @@ name = "creality-live-mcp"
 version = "0.1.0"
 description = "MCP server for live control of a running Creality Print window through its AI-panel native bridge."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = [
     "mcp>=2.3,<3",
@@ -16,5 +18,5 @@ creality-live-mcp = "server:main"
 py-modules = ["server"]
 
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"

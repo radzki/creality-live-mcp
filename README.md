@@ -5,6 +5,8 @@ models, change settings, slice, and look at the result, while you watch it happe
 
 Tested with Creality Print 7.3.1 on Linux (X11, WebKitGTK 2.50).
 
+This is an unofficial project. It is not affiliated with or endorsed by Creality.
+
 ## How it works
 
 Creality Print 7.x has an "AI Chat Assistant" panel. It is a web view whose page calls native code
@@ -81,3 +83,7 @@ the mascot yourself once. You do not need to accept the AI terms.
 - The app pushes the account token and device list to the panel page. The collector discards both.
 - The inspector port accepts connections from any local process while the app runs this way.
 - The server depends on undocumented internals of Creality Print and may break with a new release.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
