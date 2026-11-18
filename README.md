@@ -26,14 +26,41 @@ Scene data then stays on the machine. `live_release` gives the panel back to Cre
 
 ## Setup
 
+Requirements: Linux with X11, Creality Print 7.3.x, [`uv`](https://docs.astral.sh/uv/), and the
+`xdotool`, `xwininfo` and ImageMagick (`import`) commands, which are used for window listing,
+screenshots and opening the AI panel. Windows and macOS are not supported.
+
+For Claude Code:
+
 ```sh
+claude mcp add --scope user creality-live -- uvx --from git+https://github.com/radzki/creality-live-mcp creality-live-mcp
+```
+
+For other MCP clients, add this to their server configuration:
+
+```json
+{
+  "mcpServers": {
+    "creality-live": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/radzki/creality-live-mcp", "creality-live-mcp"]
+    }
+  }
+}
+```
+
+The server looks for a `crealityprint` command on `PATH`; set `CREALITY_LIVE_APP` if yours is
+somewhere else (for example the path to the AppImage).
+
+### From a clone
+
+```sh
+git clone https://github.com/radzki/creality-live-mcp
+cd creality-live-mcp
 uv venv .venv
 uv pip install --python .venv/bin/python -e .
 claude mcp add --scope user creality-live -- "$PWD/.venv/bin/python" "$PWD/server.py"
 ```
-
-Also needed on the system: `xdotool`, `xwininfo` and ImageMagick (`import`), for window listing,
-screenshots and opening the AI panel. X11 only.
 
 ## Use
 
