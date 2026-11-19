@@ -30,12 +30,13 @@ import time
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
-import anyio.to_thread
 import websocket
-from mcp.server.mcpserver import Context, Image, MCPServer
+from mcp.server.elicitation import AcceptedElicitation, ElicitationResult
+from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.resolve import Elicit, Resolve
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
@@ -72,6 +73,10 @@ CLOUD_ACTIONS = {
     "cxagent_get_task", "cxagent_billing_me", "sagent_mqtt_publish", "open_login_dialog",
     "get_webrtc_local_param", "capture_mjpeg_frame", "forward_device_detail",
 }
+# Actions that start an upload to the printer. The app answers them at once with "print started"
+# and reports the real outcome later, so the server waits for that outcome.
+SEND_ACTIONS = {"send_to_printer", "send_print", "ai_send_card_send_only", "ai_send_card_start_print",
+                "ai_send_card_retry"}
 SLICE_ACTIONS = {"start_slice", "run_slice"}
 INTERIM = {"start_slice", "slice_started", "slice_progress", "tool_progress", "cxagent_status", "web_log"}
 
@@ -357,12 +362,59 @@ def _call(action: str, args: dict | None, timeout: float, expect: str | None = N
         d = done.get("data")
         failed = done.get("command") == "error" or (
             isinstance(d, dict) and (d.get("success") is False or d.get("error") not in (None, False, "")))
+        outcome = None
+        if action in SEND_ACTIONS and not failed:
+            card = data.get("card_id") or (d.get("card_id") if isinstance(d, dict) else None)
+            if not card and isinstance(d, dict) and isinstance(d.get("data"), dict):
+                card = d["data"].get("card_id")    # card actions reply with a nested envelope
+            outcome = _send_outcome(p, seq0, rid, card)
+            failed = outcome["status"] == "failed"
+        note = outcome["message"] if outcome else (d.get("message") if isinstance(d, dict) else None)
         p.eval("window.__cc.log(%s,%s)" % (
-            json.dumps(("x " if failed else "ok ") + action
-                       + (": " + str(d.get("message"))[:120] if isinstance(d, dict) and d.get("message") else "")),
+            json.dumps(("x " if failed else "ok ") + action + (": " + str(note)[:120] if note else "")),
             json.dumps("#ff6b5e" if failed else "#56df3d")))
-    return {"ok": not failed, "action": action, "reply": done.get("command"),
-            "data": _save_data_urls(d, rid, [0])}
+    result = {"ok": not failed, "action": action, "reply": done.get("command"),
+              "data": _save_data_urls(d, rid, [0])}
+    if outcome:
+        result["send"] = outcome
+    return result
+
+
+def _send_outcome(p: Page, seq0: int, rid: str, card_id: str | None, wait: float = 60) -> dict:
+    """Follow a send after the app's immediate reply: the app reports refusal, upload progress and
+    the final result as separate events."""
+    last = {"status": "started", "message": "Accepted by the app; no upload progress reported yet."}
+    t0 = time.time()
+    while time.time() - t0 < wait:
+        events = json.loads(p.eval(
+            "JSON.stringify(window.__cc.ev.filter(function(e){return e.seq>%d&&e.command==='agent_event'}))" % seq0))
+        for e in events:
+            env = e.get("data") or {}
+            kind, body = str(env.get("event", "")), env.get("data") or {}
+            if not kind.startswith("ai_send_card_") or not isinstance(body, dict):
+                continue
+            if card_id:
+                if body.get("card_id") != card_id:
+                    continue
+            elif body.get("request_id") != rid:
+                continue
+            message = str(body.get("message") or (body.get("data") or {}).get("message") or "")
+            if kind == "ai_send_card_error":
+                return {"status": "failed", "code": body.get("code"), "message": message or "Send failed."}
+            if kind == "ai_send_card_result":
+                return {"status": "done", "message": message or "Send finished."}
+            if kind == "ai_send_card_progress":
+                code = body.get("status_code")
+                if code not in (None, 0, "0"):
+                    # The app shows this as progress and then waits forever; it is a failed upload.
+                    return {"status": "failed", "code": f"UPLOAD_STATUS_{code}",
+                            "message": f"The upload to the printer failed (status {code}); the printer did "
+                                       "not confirm the file."}
+                last = {"status": "in_progress", "message": message or "Uploading.",
+                        "progress": body.get("progress")}
+        time.sleep(0.4)
+    last["note"] = f"No final result within {wait:g}s; check the printer or live_camera."
+    return last
 
 
 def _dump(value: Any, limit: int = 60_000) -> str:
@@ -625,6 +677,23 @@ def _printer_line() -> str:
         return "Printer: unknown"
 
 
+def _busy_printer() -> str | None:
+    """Why the selected printer cannot take a job right now, or None if it can (or is unknown)."""
+    try:
+        data = _call("list_printers", {}, 10).get("data")
+        items = data.get("items", []) if isinstance(data, dict) else []
+        cur = next((p for p in items if p.get("is_current")), None)
+    except Exception:
+        return None
+    if not cur or cur.get("idle"):
+        return None
+    if not cur.get("online"):
+        return f"Printer {cur.get('name')} is offline, so nothing was sent."
+    return (f"Printer {cur.get('name')} is not idle (state {cur.get('state')}), so the app would refuse the "
+            "job; nothing was sent. If a finished print is still showing on the printer, clear the bed and "
+            "confirm it on the printer's screen, then try again.")
+
+
 def _confirm_text(action: str, args: dict[str, Any]) -> str:
     """What the user is shown before a printer action runs."""
     shown = {k: v for k, v in args.items() if k != "request_id"}
@@ -670,27 +739,25 @@ def _panel_log(text: str, color: str = "#e0a030") -> None:
         pass
 
 
-async def _confirm_printer_action(ctx: Context, action: str, args: dict[str, Any]) -> None:
-    """Ask the user, through the MCP client, to approve a printer action. Raises unless they accept."""
-    text = await anyio.to_thread.run_sync(_confirm_text, action, args)
-    await anyio.to_thread.run_sync(_panel_log, f"? {action}: waiting for confirmation in the assistant")
-    try:
-        result = await ctx.elicit(text, Confirmation)
-    except Exception as e:
-        await anyio.to_thread.run_sync(_panel_log, f"x {action}: could not ask for confirmation", "#ff6b5e")
-        raise ToolError(
-            f"'{action}' reaches the physical printer and needs the user's confirmation, but this client "
-            f"could not show a confirmation prompt ({type(e).__name__}). Nothing was sent. The user can set "
-            "CREALITY_LIVE_PRINTER=allow for this server to run printer actions without the prompt.")
-    if result.action != "accept" or not result.data.confirm:
-        await anyio.to_thread.run_sync(_panel_log, f"x {action}: declined by the user", "#ff6b5e")
-        raise ToolError(f"The user did not confirm '{action}'. Nothing was sent to the printer. "
-                        "Do not retry unless the user asks for it.")
+def _printer_approval(action: str, args: dict[str, Any] | None = None) -> Elicit[Confirmation] | Confirmation:
+    """Resolver for live_call: asks the user to approve a printer action through the MCP client.
+
+    The SDK carries the question the way the negotiated protocol requires: as an input-required
+    result that the client answers by retrying the call (2026-07-28 and later), or as a mid-call
+    elicitation request (older clients). An answer only counts for the exact text it was given to.
+    """
+    if action in SEND_ACTIONS and PRINTER_MODE != "off":
+        busy = _busy_printer()
+        if busy:
+            raise ToolError(busy)
+    if action in PRINTER_ACTIONS and PRINTER_MODE == "confirm":
+        return Elicit(_confirm_text(action, dict(args or {})), Confirmation)
+    return Confirmation(confirm=True)
 
 
 @mcp.tool(annotations=CHANGES_APP)
-async def live_call(ctx: Context, action: str, args: dict[str, Any] | None = None,
-                    timeout_s: float = 30) -> str:
+def live_call(action: str, approval: Annotated[ElicitationResult[Confirmation], Resolve(_printer_approval)],
+              args: dict[str, Any] | None = None, timeout_s: float = 30) -> str:
     """Run one action in the live Creality Print window and return the app's reply.
     Use live_actions for names and parameters. Slicing waits for completion, so give start_slice a
     longer timeout_s (e.g. 300). Images in replies are saved to disk and returned as file paths.
@@ -700,9 +767,11 @@ async def live_call(ctx: Context, action: str, args: dict[str, Any] | None = Non
     if action in PRINTER_ACTIONS | PRINTER_PREP_ACTIONS and PRINTER_MODE == "off":
         raise ToolError(f"'{action}' reaches the physical printer and printer actions are turned off "
                         "(CREALITY_LIVE_PRINTER=off).")
-    if action in PRINTER_ACTIONS and PRINTER_MODE == "confirm":
-        await _confirm_printer_action(ctx, action, dict(args or {}))
-    return _dump(await anyio.to_thread.run_sync(_call, action, args, max(1.0, timeout_s)))
+    if not (isinstance(approval, AcceptedElicitation) and approval.data.confirm):
+        _panel_log(f"x {action}: declined by the user", "#ff6b5e")
+        raise ToolError(f"The user did not confirm '{action}'. Nothing was sent to the printer. "
+                        "Do not retry unless the user asks for it.")
+    return _dump(_call(action, args, max(1.0, timeout_s)))
 
 
 @mcp.tool(annotations=READ_ONLY)
