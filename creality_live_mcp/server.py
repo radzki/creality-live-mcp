@@ -51,7 +51,7 @@ if PRINTER_MODE not in ("confirm", "allow", "off"):
     PRINTER_MODE = "off"
 CACHE = Path(os.environ.get("CREALITY_LIVE_CACHE") or Path.home() / ".cache" / "creality-live-mcp")
 
-MARK = "claude-live:"
+MARK = "claude-live:"  # kept as-is so pages taken over by earlier versions are still found
 CLOUD_RE = re.compile(r"^https://cxagent(-dev)?\.crealitycloud\.(com|cn)(/|\?|$)")
 
 # Actions that make the physical printer do something. Each one needs the user's confirmation.
@@ -207,15 +207,15 @@ INSTALL_JS = """(function(){
   };
   window.applyThemeFromCpp = function(){};
   window.applyEditionFromCpp = function(){};
-  document.title = "Claude live control";
+  document.title = "AI live control";
   var b = document.body;
   b.textContent = "";
   b.style.cssText = "margin:0;padding:14px;background:#17191c;color:#d8dbe0;font:13px/1.45 system-ui,sans-serif";
   var h = document.createElement("div");
-  h.textContent = "Claude live control";
+  h.textContent = "AI live control";
   h.style.cssText = "font-size:15px;font-weight:600;color:#fff;margin-bottom:4px";
   var n = document.createElement("div");
-  n.textContent = "Creality's cloud assistant is disconnected while Claude is attached. Actions Claude runs appear below.";
+  n.textContent = "Creality's cloud assistant is disconnected while an AI assistant is attached through creality-live-mcp. Actions it runs appear below.";
   n.style.cssText = "color:#8b919a;margin-bottom:12px";
   var log = document.createElement("div");
   log.style.cssText = "font:12px/1.5 ui-monospace,monospace;white-space:pre-wrap;word-break:break-word";
@@ -335,7 +335,7 @@ def _save_data_urls(value: Any, stem: str, counter: list[int]) -> Any:
 
 def _call(action: str, args: dict | None, timeout: float, expect: str | None = None) -> dict:
     data = dict(args or {})
-    rid = str(data.setdefault("request_id", "claude-" + uuid.uuid4().hex[:10]))
+    rid = str(data.setdefault("request_id", "live-" + uuid.uuid4().hex[:10]))
     shown = {k: v for k, v in data.items() if k != "request_id"}
     label = action + (" " + json.dumps(shown, ensure_ascii=False)[:160] if shown else "")
     msg = json.dumps({"command": action, "data": data})
@@ -424,15 +424,40 @@ def _dump(value: Any, limit: int = 60_000) -> str:
     return text
 
 
+# ---------------------------------------------------------------- system tools
+
+# External commands the server runs, and the package that provides each one.
+TOOLS = {
+    "ps": "procps",
+    "xdotool": "xdotool",
+    "xwininfo": "x11-utils (Debian/Ubuntu) or xorg-xwininfo (Arch/Fedora)",
+    "import": "imagemagick",
+}
+
+
+def _missing_tools(*names: str) -> list[str]:
+    return [n for n in (names or TOOLS) if shutil.which(n) is None]
+
+
+def _need(*names: str) -> None:
+    """Raise a readable error if a command this server runs is not installed."""
+    missing = _missing_tools(*names)
+    if missing:
+        raise ToolError("Missing system commands: " + ", ".join(f"{n} (package {TOOLS[n]})" for n in missing)
+                        + ". Install them and try again.")
+
+
 # ---------------------------------------------------------------- windows
 
 def _app_pids() -> list[int]:
+    _need("ps")
     r = subprocess.run(["ps", "-C", "CrealityPrint", "-o", "pid=,stat="], capture_output=True, text=True)
     rows = [line.split() for line in r.stdout.splitlines()]
     return [int(row[0]) for row in rows if len(row) == 2 and not row[1].startswith("Z")]
 
 
 def _windows() -> list[dict]:
+    _need("xdotool")
     out = []
     for pid in _app_pids():
         r = subprocess.run(["xdotool", "search", "--onlyvisible", "--pid", str(pid)],
@@ -564,8 +589,11 @@ def _press_ai_button() -> bool:
 def live_status() -> str:
     """Report whether Creality Print is running, controllable, and attached, and list its open windows
     (dialogs show up here as extra windows)."""
-    status: dict[str, Any] = {"app_running": bool(_app_pids()), "inspector": _inspector_up(),
-                              "printer_actions": PRINTER_MODE}
+    missing = _missing_tools()
+    status: dict[str, Any] = {"app_running": bool(_app_pids()) if "ps" not in missing else None,
+                              "inspector": _inspector_up(), "printer_actions": PRINTER_MODE}
+    if missing:
+        status["missing_tools"] = {n: TOOLS[n] for n in missing}
     if status["inspector"]:
         try:
             with _lock:
@@ -575,7 +603,7 @@ def live_status() -> str:
         except ToolError as e:
             status["attached"] = False
             status["hint"] = str(e)
-        status["windows"] = _windows()
+        status["windows"] = _windows() if "xdotool" not in missing else None
     elif status["app_running"]:
         status["hint"] = ("Running without the inspector. Ask the user to save and close it, "
                           "then call live_launch.")
@@ -701,14 +729,14 @@ def _confirm_text(action: str, args: dict[str, Any]) -> str:
     verb = str(shown.get("action", "")).lower() if action == "print_control" else {
         "PAUSE_PRINTING": "pause", "RESUME_PRINTING": "resume", "STOP_PRINTING": "stop"}.get(action)
     if verb:
-        head = f"Claude wants to {verb} the current print."
+        head = f"The assistant wants to {verb} the current print."
     elif action == "move_print_head":
         target = ", ".join(f"{k.upper()}={shown[k]}" for k in ("x", "y", "z") if k in shown)
-        head = f"Claude wants to move the print head to {target or '(no target given)'}."
+        head = f"The assistant wants to move the print head to {target or '(no target given)'}."
     else:
         upload_only = action == "ai_send_card_send_only"
-        head = ("Claude wants to upload the sliced plate to the printer (without starting it)." if upload_only
-                else "Claude wants to send the current plate to the printer and START PRINTING.")
+        head = ("The assistant wants to upload the sliced plate to the printer (without starting it)." if upload_only
+                else "The assistant wants to send the current plate to the printer and START PRINTING.")
         try:
             s = _call("get_slicer_state", None, 15)["data"]["state"]
             plate = s.get("current_plate") or {}
@@ -813,6 +841,7 @@ def live_state(full: bool = False) -> str:
 def live_screenshot(window_id: int | None = None, max_width: int = 1600) -> Image:
     """Capture a Creality Print window as an image (the main window by default; pass a window id from
     live_status to capture a dialog). Works even when the window is covered by other windows."""
+    _need("xdotool", "import")
     wins = _windows()
     if not wins:
         raise ToolError("No visible Creality Print window (it may be minimised or on another workspace).")
@@ -907,7 +936,7 @@ def live_release() -> str:
                     url = "https://cxagent.crealitycloud.com/"
                 p.eval("window.name='';location.replace(%s);'ok'" % json.dumps(url))
                 return "Released. The AI panel is loading Creality's assistant page again."
-    return "Nothing to release: the AI panel is not under Claude's control."
+    return "Nothing to release: the AI panel is not under this server's control."
 
 
 def main() -> None:

@@ -12,10 +12,10 @@ dependencies = [
 ]
 
 [project.scripts]
-creality-live-mcp = "server:main"
+creality-live-mcp = "creality_live_mcp.server:main"
 
 [tool.setuptools]
-py-modules = ["server"]
+packages = ["creality_live_mcp"]
 
 [build-system]
 requires = ["setuptools>=77"]

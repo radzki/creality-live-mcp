@@ -30,6 +30,9 @@ Requirements: Linux with X11, Creality Print 7.3.x, [`uv`](https://docs.astral.s
 `xdotool`, `xwininfo` and ImageMagick (`import`) commands, which are used for window listing,
 screenshots and opening the AI panel. Windows and macOS are not supported.
 
+On Debian or Ubuntu: `sudo apt install xdotool x11-utils imagemagick`. `live_status` lists any
+command that is missing.
+
 For Claude Code:
 
 ```sh
@@ -59,7 +62,7 @@ git clone https://github.com/radzki/creality-live-mcp
 cd creality-live-mcp
 uv venv .venv
 uv pip install --python .venv/bin/python -e .
-claude mcp add --scope user creality-live -- "$PWD/.venv/bin/python" "$PWD/server.py"
+claude mcp add --scope user creality-live -- "$PWD/.venv/bin/creality-live-mcp"
 ```
 
 ## Use
