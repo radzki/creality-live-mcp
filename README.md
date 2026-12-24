@@ -29,13 +29,32 @@ Scene data then stays on the machine. `live_release` gives the panel back to Cre
 ## Setup
 
 Requirements: Creality Print 7.3.x and [`uv`](https://docs.astral.sh/uv/), on Windows or on Linux with
-X11. macOS is not supported.
+X11. macOS is not supported yet.
 
 Linux also needs the `xdotool`, `xwininfo` and ImageMagick (`import`) commands, which are used for
 window listing, screenshots and opening the AI panel. On Debian or Ubuntu: `sudo apt install xdotool x11-utils imagemagick`. `live_status` lists any
 command that is missing.
 
-For Claude Code:
+### Windows installer
+
+In PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/radzki/creality-live-mcp/main/install.ps1 | iex
+```
+
+[The script](install.ps1) installs `uv` if it is missing, installs the server for the current user, and adds
+it to Claude Code. For other MCP clients it prints the configuration to paste. To update, close your
+MCP clients and run it again. To remove everything it added except `uv`:
+
+```powershell
+claude mcp remove --scope user creality-live
+uv tool uninstall creality-live-mcp
+```
+
+### Manual setup
+
+The commands below need `uv` and Git. For Claude Code:
 
 ```sh
 claude mcp add --scope user creality-live -- uvx --from git+https://github.com/radzki/creality-live-mcp creality-live-mcp
