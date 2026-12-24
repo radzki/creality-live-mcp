@@ -3,7 +3,8 @@
 An MCP server that lets an AI assistant drive a **running** Creality Print window: import and arrange
 models, change settings, slice, and look at the result, while you watch it happen.
 
-Tested with Creality Print 7.3.1 on Linux (X11, WebKitGTK 2.50).
+Tested with Creality Print 7.3.1 on Linux (X11, WebKitGTK 2.50) and 7.3.3 on Windows 11. On Windows,
+sending to a printer and the printer camera have not been tested yet.
 
 This is an unofficial project. It is not affiliated with or endorsed by Creality.
 
@@ -13,8 +14,9 @@ Creality Print 7.x has an "AI Chat Assistant" panel. It is a web view whose page
 through a script-message bridge (`window.wx.postMessage`) and receives replies through
 `window.handleSlicerEvent`. The native side exposes about 50 slicer actions that run on the GUI thread.
 
-This server reaches that bridge through WebKitGTK's remote inspector, which lets a local process
-evaluate JavaScript inside the app's web views. Nothing in Creality Print is patched or rebuilt.
+This server reaches that bridge through the web view's remote inspector (WebKitGTK's on Linux,
+WebView2's DevTools port on Windows), which lets a local process evaluate JavaScript inside the app's
+web views. Nothing in Creality Print is patched or rebuilt.
 
 On attach the server:
 
@@ -26,11 +28,11 @@ Scene data then stays on the machine. `live_release` gives the panel back to Cre
 
 ## Setup
 
-Requirements: Linux with X11, Creality Print 7.3.x, [`uv`](https://docs.astral.sh/uv/), and the
-`xdotool`, `xwininfo` and ImageMagick (`import`) commands, which are used for window listing,
-screenshots and opening the AI panel. Windows and macOS are not supported.
+Requirements: Creality Print 7.3.x and [`uv`](https://docs.astral.sh/uv/), on Windows or on Linux with
+X11. macOS is not supported.
 
-On Debian or Ubuntu: `sudo apt install xdotool x11-utils imagemagick`. `live_status` lists any
+Linux also needs the `xdotool`, `xwininfo` and ImageMagick (`import`) commands, which are used for
+window listing, screenshots and opening the AI panel. On Debian or Ubuntu: `sudo apt install xdotool x11-utils imagemagick`. `live_status` lists any
 command that is missing.
 
 For Claude Code:
@@ -52,8 +54,8 @@ For other MCP clients, add this to their server configuration:
 }
 ```
 
-The server looks for a `crealityprint` command on `PATH`; set `CREALITY_LIVE_APP` if yours is
-somewhere else (for example the path to the AppImage).
+On Linux the server looks for a `crealityprint` command on `PATH`; on Windows it finds the installed
+app. Set `CREALITY_LIVE_APP` if yours is somewhere else (for example the path to the AppImage).
 
 ### From a clone
 
@@ -65,6 +67,8 @@ uv pip install --python .venv/bin/python -e .
 claude mcp add --scope user creality-live -- "$PWD/.venv/bin/creality-live-mcp"
 ```
 
+On Windows the virtual environment's programs are in `.venv\Scripts` instead of `.venv/bin`.
+
 ## Use
 
 Start the app through the `live_launch` tool, or yourself with
@@ -73,11 +77,22 @@ Start the app through the `live_launch` tool, or yourself with
 WEBKIT_INSPECTOR_HTTP_SERVER=127.0.0.1:9230 GDK_CORE_DEVICE_EVENTS=1 crealityprint
 ```
 
-An instance started without the first variable cannot be controlled.
+or on Windows, in PowerShell:
+
+```powershell
+$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=9230"
+& "C:\Program Files\Creality\Creality Print 7.3\CrealityPrint.exe"
+```
+
+On Windows, some MCP clients close every program they started when they exit, including Creality Print.
+`live_launch` warns when that applies; starting the app yourself as above avoids it.
+
+An instance started without the inspector variable (the first one on Linux) cannot be controlled. On
+Windows, the app's `webview_single_process` setting also blocks control; `live_status` says so if it is on.
 
 The app only creates its AI panel when the green mascot button in the 3D view is pressed. The server
-presses it on first use with synthetic X events sent to the 3D view's own window, so the mouse pointer
-does not move; this needs the second variable and the Prepare tab to be showing. If that fails, click
+presses it on first use with synthetic events sent to the 3D view's own window, so the mouse pointer
+does not move; this needs the Prepare tab to be showing and, on Linux, the second variable. If that fails, click
 the mascot yourself once. You do not need to accept the AI terms.
 
 | Tool | Purpose |
@@ -96,9 +111,9 @@ the mascot yourself once. You do not need to accept the AI terms.
 | Variable | Default | Meaning |
 |---|---|---|
 | `CREALITY_LIVE_INSPECTOR_PORT` | `9230` | Inspector port |
-| `CREALITY_LIVE_APP` | `crealityprint` on `PATH` | Command that starts Creality Print |
+| `CREALITY_LIVE_APP` | `crealityprint` on `PATH`, or the installed app on Windows | Command that starts Creality Print |
 | `CREALITY_LIVE_PRINTER` | `confirm` | Actions that reach the physical printer: `confirm` asks you first, `allow` runs them without asking, `off` refuses them |
-| `CREALITY_LIVE_CACHE` | `~/.cache/creality-live-mcp` | App log, captured images, saved panel URL |
+| `CREALITY_LIVE_CACHE` | `~/.cache/creality-live-mcp`, or `%LOCALAPPDATA%\creality-live-mcp` on Windows | App log, captured images, saved panel URL |
 
 ## Safety and privacy
 

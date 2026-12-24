@@ -9,6 +9,7 @@ requires-python = ">=3.10"
 dependencies = [
     "mcp>=2.3,<3",
     "websocket-client>=1.8",
+    "pillow>=11; sys_platform == 'win32'",
 ]
 
 [project.scripts]
