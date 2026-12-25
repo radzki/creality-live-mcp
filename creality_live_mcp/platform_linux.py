@@ -141,6 +141,10 @@ def windows() -> list[dict]:
 # The button is pressed here with synthetic X events sent to the 3D view's own window, so the
 # real pointer never moves and the window does not need focus. GTK only accepts such events
 # when the app runs with GDK_CORE_DEVICE_EVENTS=1, which live_launch sets.
+#
+# GTK also drops pointer events while it believes the pointer is outside the app's top-level
+# window, which is the case when the real pointer is elsewhere or the screen is locked. An
+# EnterNotify sent to the top-level window first makes it accept the press.
 
 class _XButtonEvent(ctypes.Structure):  # XMotionEvent shares this layout
     _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
@@ -150,8 +154,17 @@ class _XButtonEvent(ctypes.Structure):  # XMotionEvent shares this layout
                 ("state", ctypes.c_uint), ("button", ctypes.c_uint), ("same_screen", ctypes.c_int)]
 
 
+class _XCrossingEvent(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p), ("window", ctypes.c_ulong), ("root", ctypes.c_ulong),
+                ("subwindow", ctypes.c_ulong), ("time", ctypes.c_ulong),
+                ("x", ctypes.c_int), ("y", ctypes.c_int), ("x_root", ctypes.c_int), ("y_root", ctypes.c_int),
+                ("mode", ctypes.c_int), ("detail", ctypes.c_int), ("same_screen", ctypes.c_int),
+                ("focus", ctypes.c_int), ("state", ctypes.c_uint)]
+
+
 class _XEvent(ctypes.Union):
-    _fields_ = [("b", _XButtonEvent), ("pad", ctypes.c_long * 24)]
+    _fields_ = [("b", _XButtonEvent), ("c", _XCrossingEvent), ("pad", ctypes.c_long * 24)]
 
 
 def click(win: int, x: int, y: int) -> None:
@@ -165,6 +178,10 @@ def click(win: int, x: int, y: int) -> None:
     X.XTranslateCoordinates.argtypes = [
         ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
         ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulong)]
+    X.XQueryTree.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_uint)]
+    X.XFree.argtypes = [ctypes.c_void_p]
     X.XFlush.argtypes = [ctypes.c_void_p]
     X.XCloseDisplay.argtypes = [ctypes.c_void_p]
     d = X.XOpenDisplay(None)
@@ -183,6 +200,24 @@ def click(win: int, x: int, y: int) -> None:
             X.XSendEvent(d, win, 1, mask, ctypes.byref(e))
             X.XFlush(d)
             time.sleep(pause)
+
+        # EnterNotify on the top-level window (the 3D view's parent), at the same spot.
+        tree_root, top, kids, count = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_void_p(), ctypes.c_uint()
+        if X.XQueryTree(d, win, ctypes.byref(tree_root), ctypes.byref(top), ctypes.byref(kids),
+                        ctypes.byref(count)):
+            if kids:
+                X.XFree(kids)
+            if top.value and top.value != root:
+                tx, ty = ctypes.c_int(), ctypes.c_int()
+                X.XTranslateCoordinates(d, win, top.value, x, y, ctypes.byref(tx), ctypes.byref(ty),
+                                        ctypes.byref(child))
+                e = _XEvent()
+                c = e.c
+                c.type, c.display, c.window, c.root, c.same_screen, c.focus = 7, d, top.value, root, 1, 1
+                c.x, c.y, c.x_root, c.y_root, c.detail = tx.value, ty.value, rx.value, ry.value, 3
+                X.XSendEvent(d, top.value, 1, 1 << 4, ctypes.byref(e))   # detail 3: NotifyNonlinear
+                X.XFlush(d)
+                time.sleep(0.2)
 
         send(6, 1 << 6, 0, 0, 0.25)        # MotionNotify, twice so the button registers the hover
         send(6, 1 << 6, 0, 0, 0.25)
@@ -206,6 +241,10 @@ def canvas_window() -> tuple[int, int, int] | None:
     return (wid, w, h) if w > 300 and h > 300 else None
 
 
+def check_screenshot_tools() -> None:
+    _need("xdotool", "import")
+
+
 def ui_scale(window: int) -> float:
     return 1.0
 
@@ -220,7 +259,7 @@ def pixels(window: int, x: int, y: int, w: int, h: int) -> bytes:
 
 
 def screenshot(window: int, max_width: int) -> bytes:
-    _need("xdotool", "import")
+    check_screenshot_tools()
     r = subprocess.run(["import", "-window", str(window), "-resize", f"{max_width}x>", "png:-"],
                        capture_output=True)
     if r.returncode != 0 or not r.stdout:

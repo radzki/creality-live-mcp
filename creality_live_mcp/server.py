@@ -701,6 +701,7 @@ def live_state(full: bool = False) -> str:
 def live_screenshot(window_id: int | None = None, max_width: int = 1600) -> Image:
     """Capture a Creality Print window as an image (the main window by default; pass a window id from
     live_status to capture a dialog). Works even when the window is covered by other windows."""
+    native.check_screenshot_tools()
     wins = native.windows()
     if not wins:
         raise ToolError("No visible Creality Print window (it may be minimised or on another workspace).")

@@ -247,6 +247,10 @@ def canvas_window() -> tuple[int, int, int] | None:
     return (wid, w, h) if w > 300 and h > 300 else None
 
 
+def check_screenshot_tools() -> None:
+    pass  # nothing external is needed
+
+
 def ui_scale(window: int) -> float:
     return (_user32.GetDpiForWindow(window) or 96) / 96
 
