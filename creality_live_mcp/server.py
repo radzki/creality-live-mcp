@@ -8,31 +8,27 @@ and receives replies through window.handleSlicerEvent(). The native side
 exposes ~50 slicer actions (import, move, rotate, arrange, apply_config,
 slice, ...) that run on the GUI thread, so every call is visible in the app.
 
-This server reaches that bridge through WebKitGTK's remote inspector
-(WEBKIT_INSPECTOR_HTTP_SERVER), which lets a local process evaluate
-JavaScript inside the app's web views. On attach it disconnects Creality's
+This server reaches that bridge through the web view's remote inspector
+(WebKitGTK's on Linux, WebView2's DevTools port on Windows), which lets a
+local process evaluate JavaScript inside the app's web views. On attach it disconnects Creality's
 cloud agent, replaces the cloud chat page with a local blank page, and
 installs a small collector, so scene data stays on this machine.
 """
 from __future__ import annotations
 
 import base64
-import ctypes
-import html
 import ipaddress
 import json
 import os
 import re
 import shutil
-import subprocess
+import sys
 import threading
 import time
-import urllib.request
 import uuid
 from pathlib import Path
 from typing import Annotated, Any
 
-import websocket
 from mcp.server.elicitation import AcceptedElicitation, ElicitationResult
 from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -40,8 +36,16 @@ from mcp.server.mcpserver.resolve import Elicit, Resolve
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
-PORT = int(os.environ.get("CREALITY_LIVE_INSPECTOR_PORT", "9230"))
-APP = os.environ.get("CREALITY_LIVE_APP") or shutil.which("crealityprint") or "crealityprint"
+from .common import opener
+
+if sys.platform == "win32":
+    from . import platform_windows as native
+else:
+    from . import platform_linux as native
+
+Page = native.Page
+
+APP = os.environ.get("CREALITY_LIVE_APP") or native.default_app()
 # What to do with actions that reach the physical printer:
 #   confirm (default)  ask the user in the MCP client before each one
 #   allow              run them without asking
@@ -49,7 +53,7 @@ APP = os.environ.get("CREALITY_LIVE_APP") or shutil.which("crealityprint") or "c
 PRINTER_MODE = os.environ.get("CREALITY_LIVE_PRINTER", "confirm").strip().lower()
 if PRINTER_MODE not in ("confirm", "allow", "off"):
     PRINTER_MODE = "off"
-CACHE = Path(os.environ.get("CREALITY_LIVE_CACHE") or Path.home() / ".cache" / "creality-live-mcp")
+CACHE = Path(os.environ.get("CREALITY_LIVE_CACHE") or native.CACHE_DIR)
 
 MARK = "claude-live:"  # kept as-is so pages taken over by earlier versions are still found
 CLOUD_RE = re.compile(r"^https://cxagent(-dev)?\.crealitycloud\.(com|cn)(/|\?|$)")
@@ -85,7 +89,6 @@ CHANGES_APP = ToolAnnotations(read_only_hint=False, destructive_hint=True, open_
 STARTS_APP = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False)
 
 _lock = threading.Lock()
-_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 mcp = MCPServer(
     "creality-live-mcp",
@@ -103,74 +106,33 @@ mcp = MCPServer(
 
 # ---------------------------------------------------------------- inspector
 
-class Page:
-    """One WebKit remote-inspector connection to a web view."""
-
-    def __init__(self, socket_path: str, timeout: float = 10):
-        self.ws = websocket.create_connection(f"ws://127.0.0.1:{PORT}{socket_path}", timeout=timeout)
-        self.target: str | None = None
-        self._id = 0
-        while self.target is None:
-            self._pump(json.loads(self.ws.recv()))
-
-    def __enter__(self) -> "Page":
-        return self
-
-    def __exit__(self, *exc: Any) -> None:
-        try:
-            self.ws.close()
-        except Exception:
-            pass
-
-    def _pump(self, msg: dict) -> dict | None:
-        method = msg.get("method")
-        if method == "Target.targetCreated":
-            self.target = msg["params"]["targetInfo"]["targetId"]
-        elif method == "Target.didCommitProvisionalTarget":
-            self.target = msg["params"]["newTargetId"]
-        elif method == "Target.dispatchMessageFromTarget":
-            return json.loads(msg["params"]["message"])
-        return None
-
-    def eval(self, expr: str) -> Any:
-        self._id += 1
-        inner = {"id": self._id, "method": "Runtime.evaluate",
-                 "params": {"expression": expr, "returnByValue": True}}
-        self.ws.send(json.dumps({"id": 10_000 + self._id, "method": "Target.sendMessageToTarget",
-                                 "params": {"targetId": self.target, "message": json.dumps(inner)}}))
-        while True:
-            reply = self._pump(json.loads(self.ws.recv()))
-            if reply is None or reply.get("id") != self._id:
-                continue
-            if "error" in reply:
-                raise RuntimeError(f"inspector error: {reply['error']}")
-            res = reply["result"]
-            if res.get("wasThrown"):
-                raise RuntimeError(f"JavaScript error: {res['result'].get('description')}")
-            return res["result"].get("value")
-
-
-def _inspector_up() -> bool:
-    try:
-        _opener.open(f"http://127.0.0.1:{PORT}/", timeout=2).close()
-        return True
-    except OSError:
-        return False
-
-
 def _targets() -> list[dict]:
     try:
-        body = _opener.open(f"http://127.0.0.1:{PORT}/", timeout=3).read().decode("utf-8", "replace")
+        return native.targets()
     except OSError:
-        if _app_pids():
+        if native.app_pids():
             raise ToolError(
-                "Creality Print is running, but without the WebKit inspector, so it cannot be controlled. "
-                "Ask the user to save their work and close it, then call live_launch.")
+                f"Creality Print is running, but without the {native.INSPECTOR}, so it cannot be controlled. "
+                "Ask the user to save their work and close it, then call live_launch." + _single_process_hint())
         raise ToolError("Creality Print is not running. Call live_launch.")
-    out = []
-    for m in re.finditer(r'class="targeturl">(.*?)</div>.*?(/socket/\d+/\d+/WebPage)', body, re.S):
-        out.append({"url": html.unescape(m.group(1)), "socket": m.group(2)})
-    return out
+
+
+def _app_config() -> dict:
+    """The newest Creality.conf, or {} if it cannot be read."""
+    try:
+        text = native.config_files()[0].read_text(encoding="utf-8")
+        return json.JSONDecoder().raw_decode(text.lstrip())[0]  # a checksum line may follow the JSON
+    except (OSError, ValueError, IndexError):
+        return {}
+
+
+def _single_process_hint() -> str:
+    """On Windows this app setting replaces the browser arguments that open the debugging port."""
+    value = (_app_config().get("app") or {}).get("webview_single_process")
+    if sys.platform != "win32" or str(value).lower() not in ("1", "true"):
+        return ""
+    return (" The app's webview_single_process setting is on, which blocks live control: with the app closed, "
+            f"set it to false in {native.config_files()[0]}.")
 
 
 # ---------------------------------------------------------------- page scripts
@@ -277,11 +239,18 @@ def _find_chat_socket() -> str | None:
 def _chat_socket() -> str:
     """The AI panel's web view. Opens the panel if the app has not created it yet."""
     sock = _find_chat_socket()
-    if sock is None and _press_ai_button():
-        deadline = time.time() + 10
-        while sock is None and time.time() < deadline:
+    for _ in range(3):
+        if sock is not None or not _press_ai_button():
+            break
+        start = time.time()
+        while sock is None and time.time() - start < 10:
             time.sleep(0.4)
             sock = _find_chat_socket()
+            # The button toggles the panel, so press again only if the last press opened nothing.
+            if sock is None and time.time() - start > 3 and not _panel_window_open():
+                break
+        if sock is None and _panel_window_open():
+            break
     if sock is None:
         raise ToolError(
             "Creality Print is running, but its AI panel is not open and could not be opened automatically. "
@@ -424,163 +393,54 @@ def _dump(value: Any, limit: int = 60_000) -> str:
     return text
 
 
-# ---------------------------------------------------------------- system tools
-
-# External commands the server runs, and the package that provides each one.
-TOOLS = {
-    "ps": "procps",
-    "xdotool": "xdotool",
-    "xwininfo": "x11-utils (Debian/Ubuntu) or xorg-xwininfo (Arch/Fedora)",
-    "import": "imagemagick",
-}
-
-
-def _missing_tools(*names: str) -> list[str]:
-    return [n for n in (names or TOOLS) if shutil.which(n) is None]
-
-
-def _need(*names: str) -> None:
-    """Raise a readable error if a command this server runs is not installed."""
-    missing = _missing_tools(*names)
-    if missing:
-        raise ToolError("Missing system commands: " + ", ".join(f"{n} (package {TOOLS[n]})" for n in missing)
-                        + ". Install them and try again.")
-
-
-# ---------------------------------------------------------------- windows
-
-def _app_pids() -> list[int]:
-    _need("ps")
-    r = subprocess.run(["ps", "-C", "CrealityPrint", "-o", "pid=,stat="], capture_output=True, text=True)
-    rows = [line.split() for line in r.stdout.splitlines()]
-    return [int(row[0]) for row in rows if len(row) == 2 and not row[1].startswith("Z")]
-
-
-def _windows() -> list[dict]:
-    _need("xdotool")
-    out = []
-    for pid in _app_pids():
-        r = subprocess.run(["xdotool", "search", "--onlyvisible", "--pid", str(pid)],
-                           capture_output=True, text=True)
-        for wid in r.stdout.split():
-            name = subprocess.run(["xdotool", "getwindowname", wid], capture_output=True, text=True).stdout.strip()
-            geo = subprocess.run(["xdotool", "getwindowgeometry", wid], capture_output=True, text=True).stdout
-            m = re.search(r"Geometry: (\d+)x(\d+)", geo)
-            w, h = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
-            if w > 1 and h > 1:
-                out.append({"id": int(wid), "title": name, "width": w, "height": h})
-    return sorted(out, key=lambda x: -x["width"] * x["height"])
-
-
 # ---------------------------------------------------------------- opening the AI panel
 #
 # The app only creates the AI panel when its floating mascot button in the 3D view is pressed.
-# The button is pressed here with synthetic X events sent to the 3D view's own window, so the
-# real pointer never moves and the window does not need focus. GTK only accepts such events
-# when the app runs with GDK_CORE_DEVICE_EVENTS=1, which live_launch sets.
-
-class _XButtonEvent(ctypes.Structure):  # XMotionEvent shares this layout
-    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
-                ("display", ctypes.c_void_p), ("window", ctypes.c_ulong), ("root", ctypes.c_ulong),
-                ("subwindow", ctypes.c_ulong), ("time", ctypes.c_ulong),
-                ("x", ctypes.c_int), ("y", ctypes.c_int), ("x_root", ctypes.c_int), ("y_root", ctypes.c_int),
-                ("state", ctypes.c_uint), ("button", ctypes.c_uint), ("same_screen", ctypes.c_int)]
-
-
-class _XEvent(ctypes.Union):
-    _fields_ = [("b", _XButtonEvent), ("pad", ctypes.c_long * 24)]
-
-
-def _synthetic_click(win: int, x: int, y: int) -> None:
-    X = ctypes.CDLL("libX11.so.6")
-    X.XOpenDisplay.restype = ctypes.c_void_p
-    X.XOpenDisplay.argtypes = [ctypes.c_char_p]
-    X.XDefaultRootWindow.restype = ctypes.c_ulong
-    X.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
-    X.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long,
-                             ctypes.POINTER(_XEvent)]
-    X.XTranslateCoordinates.argtypes = [
-        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
-        ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulong)]
-    X.XFlush.argtypes = [ctypes.c_void_p]
-    X.XCloseDisplay.argtypes = [ctypes.c_void_p]
-    d = X.XOpenDisplay(None)
-    if not d:
-        raise OSError("cannot open X display")
-    try:
-        root = X.XDefaultRootWindow(d)
-        rx, ry, child = ctypes.c_int(), ctypes.c_int(), ctypes.c_ulong()
-        X.XTranslateCoordinates(d, win, root, x, y, ctypes.byref(rx), ctypes.byref(ry), ctypes.byref(child))
-
-        def send(kind: int, mask: int, state: int, button: int, pause: float) -> None:
-            e = _XEvent()
-            b = e.b
-            b.type, b.display, b.window, b.root, b.same_screen = kind, d, win, root, 1
-            b.x, b.y, b.x_root, b.y_root, b.state, b.button = x, y, rx.value, ry.value, state, button
-            X.XSendEvent(d, win, 1, mask, ctypes.byref(e))
-            X.XFlush(d)
-            time.sleep(pause)
-
-        send(6, 1 << 6, 0, 0, 0.25)        # MotionNotify, twice so the button registers the hover
-        send(6, 1 << 6, 0, 0, 0.25)
-        send(4, 1 << 2, 0, 1, 0.2)         # ButtonPress
-        send(5, 1 << 3, 1 << 8, 1, 0.2)    # ButtonRelease
-    finally:
-        X.XCloseDisplay(d)
-
-
-def _canvas_window() -> tuple[int, int, int] | None:
-    """The 3D view: the largest child window of the main window. Returns (id, width, height)."""
-    wins = _windows()
-    if not wins:
-        return None
-    r = subprocess.run(["xwininfo", "-id", str(wins[0]["id"]), "-children"], capture_output=True, text=True)
-    kids = [(int(m.group(2)) * int(m.group(3)), int(m.group(1), 16), int(m.group(2)), int(m.group(3)))
-            for m in re.finditer(r"^\s+(0x[0-9a-f]+) .*?\s(\d+)x(\d+)[+-]", r.stdout, re.M)]
-    if not kids:
-        return None
-    _, wid, w, h = max(kids)
-    return (wid, w, h) if w > 300 and h > 300 else None
+# The platform module presses it with synthetic events sent to the 3D view's own window.
 
 
 def _mascot_at(win: int, x: int, y: int) -> bool:
     """Whether the green mascot is drawn around (x, y), so a stray click never lands elsewhere."""
-    r = subprocess.run(["import", "-window", str(win), "-crop", f"48x48+{x - 24}+{y - 24}", "+repage",
-                        "-depth", "8", "rgb:-"], capture_output=True)
-    px = r.stdout
+    px = native.pixels(win, x - 24, y - 24, 48, 48)
     green = sum(1 for i in range(0, len(px) - 2, 3) if px[i] < 90 and px[i + 1] > 150 and px[i + 2] < 150)
-    return r.returncode == 0 and green >= 20
+    return green >= 20
 
 
-def _mascot_candidates(w: int, h: int) -> list[tuple[int, int]]:
+def _mascot_candidates(w: int, h: int, scale: float) -> list[tuple[int, int]]:
     spots = []
     try:  # a position the user dragged the button to
-        for conf in sorted(Path.home().glob(".config/Creality/Creality Print/*/Creality.conf"), reverse=True):
-            pro = json.loads(conf.read_text()).get("pro_mode") or {}
-            if str(pro.get("ai_chat_float_pos_user_override")).lower() in ("1", "true"):
-                spots.append((int(float(pro["ai_chat_float_pos_x"])) + 32,
-                              int(float(pro["ai_chat_float_pos_y"])) + 32))
-            break
-    except (OSError, ValueError, KeyError, TypeError):
+        pro = _app_config().get("pro_mode") or {}
+        if str(pro.get("ai_chat_float_pos_user_override")).lower() in ("1", "true"):
+            spots.append((int(float(pro["ai_chat_float_pos_x"]) + 32 * scale),
+                          int(float(pro["ai_chat_float_pos_y"]) + 32 * scale)))
+    except (ValueError, KeyError, TypeError):
         pass
-    spots.append((w - 39, h - 128))        # the default spot, above the Slice button
+    spots.append((int(w - 39 * scale), int(h - 128 * scale)))   # the default spot, above the Slice button
     return [(x, y) for x, y in spots if 24 <= x <= w - 24 and 24 <= y <= h - 24]
 
 
-def _press_ai_button() -> bool:
-    """Press the mascot button in the 3D view. Returns whether a press was sent."""
-    try:
-        canvas = _canvas_window()
-        if not canvas:
+def _panel_window_open() -> bool:
+    return any(w["title"] == "AI Chat Assistant" for w in native.windows())
+
+
+def _press_ai_button(wait: float = 6) -> bool:
+    """Press the mascot button in the 3D view, waiting for it to be drawn (the app may still be
+    starting). Returns whether a press was sent."""
+    deadline = time.time() + wait
+    while True:
+        try:
+            canvas = native.canvas_window()
+            if canvas:
+                wid, w, h = canvas
+                for x, y in _mascot_candidates(w, h, native.ui_scale(wid)):
+                    if _mascot_at(wid, x, y):
+                        native.click(wid, x, y)
+                        return True
+        except (OSError, ValueError):
+            pass
+        if time.time() > deadline:
             return False
-        wid, w, h = canvas
-        for x, y in _mascot_candidates(w, h):
-            if _mascot_at(wid, x, y):
-                _synthetic_click(wid, x, y)
-                return True
-    except (OSError, ValueError):
-        pass
-    return False
+        time.sleep(0.4)
 
 
 # ---------------------------------------------------------------- tools
@@ -589,11 +449,11 @@ def _press_ai_button() -> bool:
 def live_status() -> str:
     """Report whether Creality Print is running, controllable, and attached, and list its open windows
     (dialogs show up here as extra windows)."""
-    missing = _missing_tools()
-    status: dict[str, Any] = {"app_running": bool(_app_pids()) if "ps" not in missing else None,
-                              "inspector": _inspector_up(), "printer_actions": PRINTER_MODE}
+    missing = [n for n in native.TOOLS if shutil.which(n) is None]
+    status: dict[str, Any] = {"app_running": bool(native.app_pids()) if "ps" not in missing else None,
+                              "inspector": native.inspector_up(), "printer_actions": PRINTER_MODE}
     if missing:
-        status["missing_tools"] = {n: TOOLS[n] for n in missing}
+        status["missing_tools"] = {n: native.TOOLS[n] for n in missing}
     if status["inspector"]:
         try:
             with _lock:
@@ -603,10 +463,10 @@ def live_status() -> str:
         except ToolError as e:
             status["attached"] = False
             status["hint"] = str(e)
-        status["windows"] = _windows() if "xdotool" not in missing else None
+        status["windows"] = native.windows() if "xdotool" not in missing else None
     elif status["app_running"]:
         status["hint"] = ("Running without the inspector. Ask the user to save and close it, "
-                          "then call live_launch.")
+                          "then call live_launch." + _single_process_hint())
     else:
         status["hint"] = "Not running. Call live_launch."
     return _dump(status)
@@ -616,9 +476,9 @@ def live_status() -> str:
 def live_launch(file: str | None = None) -> str:
     """Start Creality Print with live control enabled, optionally opening a project or model file.
     Does nothing if it is already running with control enabled; never closes a running instance."""
-    if _inspector_up():
+    if native.inspector_up():
         return "Creality Print is already running with live control enabled."
-    if _app_pids():
+    if native.app_pids():
         raise ToolError("Creality Print is already running without live control. Ask the user to save "
                         "their work and close it, then call live_launch again.")
     args = [APP]
@@ -628,17 +488,17 @@ def live_launch(file: str | None = None) -> str:
             raise ToolError(f"File not found: {path}")
         args.append(str(path))
     CACHE.mkdir(parents=True, exist_ok=True)
-    # GDK_CORE_DEVICE_EVENTS lets the server press the AI button with synthetic events.
-    env = dict(os.environ, WEBKIT_INSPECTOR_HTTP_SERVER=f"127.0.0.1:{PORT}", GDK_CORE_DEVICE_EVENTS="1")
     with open(CACHE / "app.log", "ab") as log:
-        subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                         start_new_session=True)
+        try:
+            warning = native.launch(args, log)
+        except OSError as e:
+            raise ToolError(f"Could not start {APP!r}: {e}. Set CREALITY_LIVE_APP to the app's full path.")
     deadline = time.time() + 60
     while time.time() < deadline:
-        if _inspector_up():
-            return "Creality Print started with live control enabled."
+        if native.inspector_up():
+            return "Creality Print started with live control enabled." + warning
         time.sleep(1)
-    raise ToolError(f"Creality Print did not come up within 60s; see {CACHE / 'app.log'}.")
+    raise ToolError(f"Creality Print did not come up within 60s; see {CACHE / 'app.log'}." + _single_process_hint())
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -841,19 +701,18 @@ def live_state(full: bool = False) -> str:
 def live_screenshot(window_id: int | None = None, max_width: int = 1600) -> Image:
     """Capture a Creality Print window as an image (the main window by default; pass a window id from
     live_status to capture a dialog). Works even when the window is covered by other windows."""
-    _need("xdotool", "import")
-    wins = _windows()
+    native.check_screenshot_tools()
+    wins = native.windows()
     if not wins:
         raise ToolError("No visible Creality Print window (it may be minimised or on another workspace).")
     ids = {w["id"] for w in wins}
     wid = window_id if window_id is not None else wins[0]["id"]
     if wid not in ids:
         raise ToolError(f"Window {wid} does not belong to Creality Print. Known: {sorted(ids)}")
-    r = subprocess.run(["import", "-window", str(wid), "-resize", f"{max(200, max_width)}x>", "png:-"],
-                       capture_output=True)
-    if r.returncode != 0 or not r.stdout:
-        raise ToolError("Screenshot failed: " + r.stderr.decode("utf-8", "replace")[:300])
-    return Image(data=r.stdout, format="png")
+    try:
+        return Image(data=native.screenshot(wid, max(200, max_width)), format="png")
+    except OSError as e:
+        raise ToolError(f"Screenshot failed: {e}")
 
 
 def _app_http_port() -> int:
@@ -889,7 +748,7 @@ def live_camera(ip: str | None = None) -> Image:
         raise ToolError(f"Not an IP address: {addr!r}")
     url = f"http://127.0.0.1:{_app_http_port()}/videostream?ip={addr}&timestamp={int(time.time())}"
     try:
-        resp = _opener.open(url, timeout=15)
+        resp = opener.open(url, timeout=15)
     except OSError as e:
         raise ToolError(f"Could not open the camera stream: {e}")
     buf, frames, frame = b"", 0, None
