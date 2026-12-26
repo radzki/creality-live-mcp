@@ -3,7 +3,7 @@
 An MCP server that lets an AI assistant drive a **running** Creality Print window: import and arrange
 models, change settings, slice, and look at the result, while you watch it happen.
 
-Tested with Creality Print 7.3.1 on Linux (X11, WebKitGTK 2.50) and 7.3.3 on Windows 11. On Windows,
+Tested with Creality Print 7.3.2 on Linux (X11, WebKitGTK 2.50) and 7.3.3 on Windows 11. On Windows,
 sending to a printer and the printer camera have not been tested yet.
 
 This is an unofficial project. It is not affiliated with or endorsed by Creality.
@@ -111,8 +111,8 @@ Windows, the app's `webview_single_process` setting also blocks control; `live_s
 
 The app only creates its AI panel when the green mascot button in the 3D view is pressed. The server
 presses it on first use with synthetic events sent to the 3D view's own window, so the mouse pointer
-does not move; this needs the Prepare tab to be showing and, on Linux, the second variable. If that fails, click
-the mascot yourself once. You do not need to accept the AI terms.
+does not move and can be anywhere, even with the screen locked; this needs the Prepare tab to be showing
+and, on Linux, the second variable. If that fails, click the mascot yourself once. You do not need to accept the AI terms.
 
 | Tool | Purpose |
 |---|---|
